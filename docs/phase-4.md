@@ -91,10 +91,12 @@ and the image/pattern paths. The bot uses these positions first; legacy manual
 target points remain the fallback. If a tab is associated, the existing
 tab-switching templates are used before clicking.
 
-Guard, strip, tab-template, and strip-scroll-button configuration lives in the
-collapsed "Advanced: guard and tab switching" section at the bottom of the
-Calibrate tab. The reference/pattern image is for display and comparison; an
-optional pattern PNG can be loaded there.
+Guard, strip, and tab-template configuration lives in the collapsed
+"Advanced: guard and tab switching" section. It lists each rectangle option
+with its current bounds; select one, drag the rectangle on the left screenshot,
+and save. Tab options use the selected tab index. Strip scroll-button points
+remain in the calibration file and are used when present. The reference/pattern
+image is for display and comparison; an optional pattern PNG can be loaded.
 
 `prepare_source` identifies the selected tab from the selected templates,
 finds the target tab with its unselected/selected template, clicks the match

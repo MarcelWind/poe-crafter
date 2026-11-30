@@ -317,6 +317,8 @@ pub struct TabConfig {
     pub unselected: Option<PathBuf>,
     pub content: GridConfig,
     #[serde(default)]
+    pub header_region: Option<NormRect>,
+    #[serde(default)]
     pub layout: Option<TabLayout>,
 }
 
@@ -593,6 +595,9 @@ impl Calibration {
                 )));
             }
             validate_rect(&format!("tab {} content", tab.index), tab.content.region)?;
+            if let Some(header) = tab.header_region {
+                validate_rect(&format!("tab {} header", tab.index), header)?;
+            }
             if tab.content.columns == 0 || tab.content.rows == 0 {
                 return Err(CalibrationError::Invalid(format!(
                     "tab {} grid must have at least one row and column",
@@ -1184,6 +1189,7 @@ y = 0.2
                 columns: 12,
                 rows: 12,
             },
+            header_region: None,
             layout: None,
         };
         calibration.upsert_tab(tab).unwrap();
@@ -1221,6 +1227,7 @@ y = 0.2
                     columns: 2,
                     rows: 2,
                 },
+                header_region: None,
                 layout: None,
             })
             .unwrap();
@@ -1289,6 +1296,7 @@ y = 0.2
                     columns: 12,
                     rows: 12,
                 },
+                header_region: Some(NormRect::new(0.1, 0.02, 0.2, 0.04)),
                 layout: Some(currency_tab_layout(NormRect::new(0.1, 0.1, 0.5, 0.5))),
             })
             .unwrap();
@@ -1367,6 +1375,7 @@ y = 0.2
                 columns: 4,
                 rows: 4,
             },
+            header_region: None,
             layout: None,
         }
     }

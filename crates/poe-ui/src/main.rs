@@ -110,10 +110,6 @@ struct VisionState {
     selection: Option<NormRect>,
     target: VisionTarget,
     tab_index: u32,
-    tab_kind: String,
-    tab_name: String,
-    columns: u32,
-    rows: u32,
     message: String,
     currency_positions: BTreeMap<String, NormPoint>,
     selected_currency: Option<String>,
@@ -138,10 +134,6 @@ impl Default for VisionState {
             selection: None,
             target: VisionTarget::None,
             tab_index: 0,
-            tab_kind: "currency".to_string(),
-            tab_name: "Currency".to_string(),
-            columns: 12,
-            rows: 12,
             message: String::new(),
             currency_positions: currency_tab_supported_defaults(),
             selected_currency: Some("alt".to_string()),
@@ -696,10 +688,6 @@ impl PoEApp {
         };
         let target = self.vision.target;
         let tab_index = self.vision.tab_index;
-        let tab_kind = self.vision.tab_kind.clone();
-        let tab_name = self.vision.tab_name.clone();
-        let columns = self.vision.columns.max(1);
-        let rows = self.vision.rows.max(1);
         let image = self.vision.image.clone();
         let base = self.calibration_path();
         let mut calibration = self.calibration.take().unwrap_or_else(Calibration::empty);
@@ -742,12 +730,26 @@ impl PoEApp {
                             ))
                         });
                     let unselected = existing.as_ref().and_then(|tab| tab.unselected.clone());
-                    let layout = existing.and_then(|tab| tab.layout);
+                    let header_region = existing.as_ref().and_then(|tab| tab.header_region);
+                    let layout = existing.as_ref().and_then(|tab| tab.layout.clone());
+                    let kind = existing
+                        .as_ref()
+                        .map(|tab| tab.kind.clone())
+                        .unwrap_or_else(|| "tab".to_string());
+                    let name = existing
+                        .as_ref()
+                        .map(|tab| tab.name.clone())
+                        .unwrap_or_else(|| format!("Tab {tab_index}"));
+                    let columns = existing
+                        .as_ref()
+                        .map(|tab| tab.content.columns)
+                        .unwrap_or(12);
+                    let rows = existing.as_ref().map(|tab| tab.content.rows).unwrap_or(12);
                     calibration
                         .upsert_tab(TabConfig {
                             index: tab_index,
-                            kind: tab_kind,
-                            name: tab_name,
+                            kind,
+                            name,
                             selected,
                             unselected,
                             content: GridConfig {
@@ -755,6 +757,7 @@ impl PoEApp {
                                 columns,
                                 rows,
                             },
+                            header_region,
                             layout,
                         })
                         .map_err(|error| error.to_string())?;
@@ -772,6 +775,7 @@ impl PoEApp {
                         .ok_or_else(|| "Apply the tab content rectangle first.".to_string())?;
                     tab.selected =
                         save_crop(image, &base, rect, &format!("tab{tab_index}-selected.png"))?;
+                    tab.header_region = Some(rect);
                     calibration
                         .upsert_tab(tab)
                         .map_err(|error| error.to_string())?;
@@ -791,6 +795,7 @@ impl PoEApp {
                         rect,
                         &format!("tab{tab_index}-unselected.png"),
                     )?);
+                    tab.header_region = Some(rect);
                     calibration
                         .upsert_tab(tab)
                         .map_err(|error| error.to_string())?;
@@ -1254,10 +1259,8 @@ impl PoEApp {
 
     fn guard_options(&mut self, ui: &mut egui::Ui) {
         ui.label(
-            "Draw guard, strip, or tab-template rectangles on the screenshot at left. For a \
-             tab, draw its content grid and apply 'Tab content grid'; then draw the tab header \
-             and apply 'Tab selected template'. Switch to a different tab, capture again, and \
-             apply the same header rectangle as 'Tab unselected template'.",
+            "Select an option, then drag its rectangle on the screenshot at left. The current \
+             region is shown next to each option.",
         );
         ui.horizontal(|ui| {
             if ui
@@ -1277,61 +1280,85 @@ impl PoEApp {
             ui.label(&self.vision.message);
         }
 
-        egui::ComboBox::from_label("Apply selection to")
-            .selected_text(vision_target_label(self.vision.target))
-            .show_ui(ui, |ui| {
-                for target in vision_targets() {
-                    ui.selectable_value(
-                        &mut self.vision.target,
-                        target,
-                        vision_target_label(target),
-                    );
-                }
-            });
-        match self.vision.target {
-            VisionTarget::TabContent | VisionTarget::TabSelected | VisionTarget::TabUnselected => {
-                ui.horizontal(|ui| {
-                    ui.label("Tab index");
-                    ui.add(egui::DragValue::new(&mut self.vision.tab_index).range(0..=255));
-                    ui.label("Kind");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.vision.tab_kind).desired_width(90.0),
-                    );
-                    ui.label("Name");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.vision.tab_name).desired_width(120.0),
-                    );
-                });
-                if matches!(self.vision.target, VisionTarget::TabContent) {
-                    ui.horizontal(|ui| {
-                        ui.label("Columns");
-                        ui.add(egui::DragValue::new(&mut self.vision.columns).range(1..=64));
-                        ui.label("Rows");
-                        ui.add(egui::DragValue::new(&mut self.vision.rows).range(1..=64));
-                    });
-                }
+        ui.horizontal(|ui| {
+            ui.label("Tab index");
+            let changed = ui
+                .add(egui::DragValue::new(&mut self.vision.tab_index).range(0..=255))
+                .changed();
+            if changed
+                && matches!(
+                    self.vision.target,
+                    VisionTarget::TabContent
+                        | VisionTarget::TabSelected
+                        | VisionTarget::TabUnselected
+                )
+            {
+                self.vision.selection = self.selection_for_target(self.vision.target);
             }
-            _ => {}
+        });
+        for target in vision_targets() {
+            let rect = if self.vision.target == target {
+                self.vision.selection
+            } else {
+                self.selection_for_target(target)
+            };
+            let coords = rect
+                .map(format_rect)
+                .unwrap_or_else(|| "not set".to_string());
+            let selected = self.vision.target == target;
+            if ui
+                .add_sized(
+                    [ui.available_width(), 22.0],
+                    egui::Button::new(format!("{:<30} {}", vision_target_label(target), coords))
+                        .selected(selected),
+                )
+                .clicked()
+            {
+                self.vision.target = target;
+                self.vision.selection = self.selection_for_target(target);
+            }
         }
         if let Some(selection) = self.vision.selection {
-            ui.label(format!(
-                "Selection: x {:.4} y {:.4} w {:.4} h {:.4}",
-                selection.x, selection.y, selection.w, selection.h
-            ));
+            ui.label(format!("Rectangle: {}", format_rect(selection)));
         }
         if ui
             .add_enabled(
-                self.vision.selection.is_some() && !self.busy,
-                egui::Button::new("Apply selection"),
+                self.vision.target != VisionTarget::None
+                    && self.vision.selection.is_some()
+                    && !self.busy,
+                egui::Button::new("Save rectangle"),
             )
             .clicked()
         {
             self.apply_vision_selection();
         }
-        ui.separator();
-        self.strip_buttons_editor(ui);
     }
 
+    fn selection_for_target(&self, target: VisionTarget) -> Option<NormRect> {
+        let calibration = self.calibration.as_ref()?;
+        match target {
+            VisionTarget::Guard => calibration.guard.as_ref().map(|guard| guard.region),
+            VisionTarget::HorizontalStrip => calibration
+                .strips
+                .horizontal
+                .as_ref()
+                .map(|strip| strip.region),
+            VisionTarget::VerticalStrip => calibration
+                .strips
+                .vertical
+                .as_ref()
+                .map(|strip| strip.region),
+            VisionTarget::TabContent => calibration
+                .tab(self.vision.tab_index)
+                .map(|tab| tab.content.region),
+            VisionTarget::TabSelected | VisionTarget::TabUnselected => calibration
+                .tab(self.vision.tab_index)
+                .and_then(|tab| tab.header_region),
+            VisionTarget::None => None,
+        }
+    }
+
+    #[allow(dead_code)]
     fn strip_buttons_editor(&mut self, ui: &mut egui::Ui) {
         ui.label("Strip scroll buttons (optional)");
         let path = self.calibration_path();
@@ -2545,6 +2572,13 @@ fn vision_targets() -> [VisionTarget; 6] {
         VisionTarget::TabSelected,
         VisionTarget::TabUnselected,
     ]
+}
+
+fn format_rect(rect: NormRect) -> String {
+    format!(
+        "x {:.2} y {:.2} w {:.2} h {:.2}",
+        rect.x, rect.y, rect.w, rect.h
+    )
 }
 
 fn vision_target_label(target: VisionTarget) -> &'static str {
