@@ -82,10 +82,14 @@ drag the square to the matching slot, or edit the two-decimal coordinates
 directly. "Use game defaults" reseeds the squares from the built-in
 currency-tab map.
 
+The Calibrate page shows the left half of the screenshot on the left and a
+scrollable options column on the right. The currency table and the advanced
+guard/tab/strip setup are mutually exclusive accordion sections.
+
 Saving writes `[currency_layout]` with the positions, optional tab association,
-and the image/pattern paths. The bot uses these positions first; the manual
-target points at the top of the Calibrate tab are the fallback. If a tab is
-associated, the existing tab-switching templates are used before clicking.
+and the image/pattern paths. The bot uses these positions first; legacy manual
+target points remain the fallback. If a tab is associated, the existing
+tab-switching templates are used before clicking.
 
 Guard, strip, tab-template, and strip-scroll-button configuration lives in the
 collapsed "Advanced: guard and tab switching" section at the bottom of the

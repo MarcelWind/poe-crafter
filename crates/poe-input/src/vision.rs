@@ -86,6 +86,31 @@ impl CapturedImage {
         }
     }
 
+    /// Downscale to fit within `max_side`, preserving aspect ratio. Used for
+    /// GPU textures when the client capture exceeds the renderer limit.
+    pub fn resized_fit(&self, max_side: u32) -> Self {
+        if self.width <= max_side && self.height <= max_side {
+            return self.clone();
+        }
+        let scale = max_side as f32 / self.width.max(self.height).max(1) as f32;
+        let width = (self.width as f32 * scale).round().max(1.0) as u32;
+        let height = (self.height as f32 * scale).round().max(1.0) as u32;
+        let buffer: image::RgbaImage =
+            ImageBuffer::from_raw(self.width, self.height, self.to_rgba())
+                .expect("rgba buffer dimensions match");
+        let resized = image::imageops::resize(
+            &buffer,
+            width,
+            height,
+            image::imageops::FilterType::Triangle,
+        );
+        let mut bgra = Vec::with_capacity((width * height * 4) as usize);
+        for pixel in resized.pixels() {
+            bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+        Self::new(width, height, bgra)
+    }
+
     pub fn to_rgba(&self) -> Vec<u8> {
         let mut data = Vec::with_capacity(self.pixel_count() * 4);
         for pixel in self.bgra.chunks_exact(4) {
@@ -642,6 +667,14 @@ mod tests {
         assert!(result.score > 0.85, "score {}", result.score);
         assert!((result.center_native.0 - 320.0).abs() < 6.0);
         assert!((result.center_native.1 - 25.0).abs() < 6.0);
+    }
+
+    #[test]
+    fn resized_fit_preserves_aspect_and_limit() {
+        let image = CapturedImage::new(3000, 1000, vec![0u8; 3000 * 1000 * 4]);
+        let resized = image.resized_fit(2048);
+        assert_eq!(resized.width, 2048);
+        assert_eq!(resized.height, 683);
     }
 
     #[test]

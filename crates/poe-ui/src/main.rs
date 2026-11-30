@@ -21,6 +21,8 @@ use poe_input::{
     ItemSource, NormPoint, NormRect, Shortcut, TabConfig, TabLayout, Win32Game, Win32GameIo,
     TARGET_PANEL,
 };
+
+const DISPLAY_TEXTURE_MAX_SIDE: u32 = 2048;
 use poe_item::{parse_item, Resolver};
 use poe_session::{
     plan_currencies, CraftSession, Currency, ProgressKind, SessionConfig, SessionLogger,
@@ -68,7 +70,6 @@ enum WorkerMessage {
     Doctor(Result<String, String>),
     DataProgress(poe_data::DataProgress),
     DataReady(Result<String, String>),
-    Calibrated(Result<Calibration, String>),
     Inspected(Result<String, String>),
     PlanValidated(Result<String, String>),
     Simulated(Result<String, String>),
@@ -84,6 +85,12 @@ enum WorkerMessage {
     UpdateFinished(Result<String, String>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CalibrateSection {
+    Currency,
+    Advanced,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum VisionTarget {
     #[default]
@@ -94,13 +101,6 @@ enum VisionTarget {
     TabContent,
     TabSelected,
     TabUnselected,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct LayoutDrag {
-    start: egui::Pos2,
-    rect: NormRect,
-    resize: bool,
 }
 
 struct VisionState {
@@ -127,7 +127,6 @@ struct VisionState {
     layout_reference: Option<PathBuf>,
     layout_reference_text: String,
     layout_texture: Option<egui::TextureHandle>,
-    layout_drag: Option<LayoutDrag>,
 }
 
 impl Default for VisionState {
@@ -155,7 +154,6 @@ impl Default for VisionState {
             layout_reference: None,
             layout_reference_text: String::new(),
             layout_texture: None,
-            layout_drag: None,
         }
     }
 }
@@ -171,7 +169,6 @@ struct PoEApp {
     config: AppConfig,
     item_path: String,
     item_text: String,
-    target: String,
     calibration: Option<Calibration>,
     doctor_output: String,
     inspect_output: String,
@@ -202,6 +199,7 @@ struct PoEApp {
     builder: Option<BuilderState>,
     pending_item_anchor: Option<(i32, i32)>,
     vision: VisionState,
+    calibrate_section: Option<CalibrateSection>,
 }
 
 impl PoEApp {
@@ -219,7 +217,6 @@ impl PoEApp {
             config: AppConfig::default(),
             item_path: String::new(),
             item_text: String::new(),
-            target: "item".to_string(),
             calibration: None,
             doctor_output: String::new(),
             inspect_output: String::new(),
@@ -250,6 +247,7 @@ impl PoEApp {
             builder: None,
             pending_item_anchor: None,
             vision: VisionState::default(),
+            calibrate_section: Some(CalibrateSection::Currency),
         };
         app.reload_calibration();
         app.reload_config();
@@ -396,21 +394,6 @@ impl PoEApp {
                         }
                     }
                 }
-                WorkerMessage::Calibrated(result) => {
-                    self.busy = false;
-                    match result {
-                        Ok(calibration) => {
-                            self.status = format!(
-                                "Saved calibration to {}",
-                                self.calibration_path().display()
-                            );
-                            self.calibration = Some(calibration);
-                        }
-                        Err(error) => {
-                            self.status = format!("Calibration failed: {error}");
-                        }
-                    }
-                }
                 WorkerMessage::Inspected(result) => {
                     self.busy = false;
                     self.inspect_output = result.unwrap_or_else(|error| error);
@@ -467,9 +450,10 @@ impl PoEApp {
                     self.busy = false;
                     match result {
                         Ok(image) => {
+                            let display = image.resized_fit(DISPLAY_TEXTURE_MAX_SIDE);
                             let color = egui::ColorImage::from_rgba_unmultiplied(
-                                [image.width as usize, image.height as usize],
-                                &image.to_rgba(),
+                                [display.width as usize, display.height as usize],
+                                &display.to_rgba(),
                             );
                             self.vision.texture = Some(self.ctx.load_texture(
                                 "calibration-screenshot",
@@ -665,22 +649,6 @@ impl PoEApp {
         });
     }
 
-    fn start_calibration(&mut self) {
-        self.busy = true;
-        self.status = format!(
-            "Capturing {}: focus the game and press {}",
-            self.target, self.config.hotkeys.calibrate
-        );
-        let sender = self.sender.clone();
-        let path = self.calibration_path();
-        let config_path = self.config_path();
-        let target = self.target.clone();
-        thread::spawn(move || {
-            let result = capture_calibration(&path, &target, &config_path);
-            let _ = sender.send(WorkerMessage::Calibrated(result));
-        });
-    }
-
     fn start_screenshot(&mut self) {
         self.busy = true;
         self.vision.message = "Capturing client screenshot...".to_string();
@@ -850,23 +818,207 @@ impl PoEApp {
         }
     }
 
-    fn currency_layout_editor(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Currency tab layout");
+    fn accordion_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        section: CalibrateSection,
+        label: &str,
+    ) -> bool {
+        let open = self.calibrate_section == Some(section);
+        let marker = if open { "v" } else { ">" };
+        let response = ui.add_sized(
+            [ui.available_width(), 26.0],
+            egui::Button::new(format!("{marker}  {label}")).selected(open),
+        );
+        if response.clicked() {
+            self.calibrate_section = if open { None } else { Some(section) };
+        }
+        open
+    }
+
+    fn calibrate_options(&mut self, ui: &mut egui::Ui) {
+        if self.busy {
+            ui.label("Working...");
+        }
+        if self.accordion_header(ui, CalibrateSection::Currency, "Currency tab layout") {
+            self.currency_positions_controls(ui);
+        }
+        if self.accordion_header(
+            ui,
+            CalibrateSection::Advanced,
+            "Advanced: guard and tab switching",
+        ) {
+            self.guard_options(ui);
+        }
+    }
+
+    fn draw_calibrate_canvas(&mut self, ui: &mut egui::Ui) {
+        const X_SPAN: f32 = 0.5;
+        if ui
+            .add_enabled(
+                !self.busy && !self.update_busy,
+                egui::Button::new("Capture stash screenshot"),
+            )
+            .clicked()
+        {
+            self.start_screenshot();
+        }
+        let texture = self.vision.texture.clone();
+        let aspect = self
+            .vision
+            .image
+            .as_ref()
+            .map(|image| (image.width as f32 * X_SPAN) / image.height.max(1) as f32)
+            .unwrap_or(0.55);
+        let mut width = ui.available_width().clamp(200.0, 700.0);
+        let mut height = width / aspect.max(0.1);
+        if height > 680.0 {
+            height = 680.0;
+            width = height * aspect.max(0.1);
+        }
+        let (response, painter) =
+            ui.allocate_painter(egui::vec2(width, height), egui::Sense::click_and_drag());
+        let frame = response.rect;
+        if let Some(texture) = &texture {
+            painter.image(
+                texture.id(),
+                frame,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(X_SPAN, 1.0)),
+                egui::Color32::WHITE,
+            );
+        } else {
+            painter.rect_filled(
+                frame,
+                egui::CornerRadius::ZERO,
+                egui::Color32::from_gray(24),
+            );
+            painter.text(
+                frame.center(),
+                egui::Align2::CENTER_CENTER,
+                "Capture a stash screenshot or load the pattern image",
+                egui::FontId::proportional(14.0),
+                egui::Color32::GRAY,
+            );
+        }
+        for key in Calibration::currency_targets() {
+            if let Some(point) = self.vision.currency_positions.get(*key) {
+                if point.x > X_SPAN {
+                    continue;
+                }
+                let center = egui::pos2(
+                    frame.left() + point.x / X_SPAN * frame.width(),
+                    frame.top() + point.y * frame.height(),
+                );
+                let selected = self.vision.selected_currency.as_deref() == Some(*key);
+                let size = if selected { 16.0 } else { 12.0 };
+                let square = egui::Rect::from_center_size(center, egui::vec2(size, size));
+                painter.rect_filled(
+                    square,
+                    egui::CornerRadius::ZERO,
+                    if selected {
+                        egui::Color32::YELLOW
+                    } else {
+                        egui::Color32::LIGHT_GREEN
+                    },
+                );
+                painter.text(
+                    center + egui::vec2(8.0, -8.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    *key,
+                    egui::FontId::monospace(9.0),
+                    egui::Color32::WHITE,
+                );
+            }
+        }
+        if let Some(selection) = self.vision.selection {
+            if selection.x <= X_SPAN {
+                let min = egui::pos2(
+                    frame.left() + selection.x / X_SPAN * frame.width(),
+                    frame.top() + selection.y * frame.height(),
+                );
+                let max = egui::pos2(
+                    frame.left() + (selection.x + selection.w).min(X_SPAN) / X_SPAN * frame.width(),
+                    frame.top() + (selection.y + selection.h).min(1.0) * frame.height(),
+                );
+                let stroke = egui::Stroke::new(2.0, egui::Color32::YELLOW);
+                painter.line_segment([min, egui::pos2(max.x, min.y)], stroke);
+                painter.line_segment([egui::pos2(max.x, min.y), max], stroke);
+                painter.line_segment([max, egui::pos2(min.x, max.y)], stroke);
+                painter.line_segment([egui::pos2(min.x, max.y), min], stroke);
+            }
+        }
+        match self.calibrate_section {
+            Some(CalibrateSection::Currency) => {
+                if response.drag_started() {
+                    if let Some(pointer) = response.interact_pointer_pos() {
+                        if let Some(key) = hit_currency_span(
+                            frame,
+                            &self.vision.currency_positions,
+                            pointer,
+                            X_SPAN,
+                        ) {
+                            self.vision.selected_currency = Some(key.clone());
+                            self.vision.currency_drag = Some(key);
+                        } else {
+                            self.vision.currency_drag = None;
+                        }
+                    }
+                }
+                if response.dragged() {
+                    if let (Some(key), Some(pointer)) = (
+                        self.vision.currency_drag.clone(),
+                        response.interact_pointer_pos(),
+                    ) {
+                        let point = NormPoint::new(
+                            (pointer.x - frame.left()) / frame.width().max(1.0) * X_SPAN,
+                            (pointer.y - frame.top()) / frame.height().max(1.0),
+                        );
+                        if point.is_valid() {
+                            self.vision.currency_positions.insert(key, point);
+                        }
+                    }
+                }
+                if response.drag_stopped() {
+                    self.vision.currency_drag = None;
+                }
+                if response.clicked() {
+                    if let Some(pointer) = response.interact_pointer_pos() {
+                        if let Some(key) = hit_currency_span(
+                            frame,
+                            &self.vision.currency_positions,
+                            pointer,
+                            X_SPAN,
+                        ) {
+                            self.vision.selected_currency = Some(key);
+                        }
+                    }
+                }
+            }
+            Some(CalibrateSection::Advanced) => {
+                if response.drag_started() {
+                    self.vision.drag_start = response.interact_pointer_pos();
+                }
+                if response.dragged() {
+                    if let (Some(start), Some(current)) =
+                        (self.vision.drag_start, response.interact_pointer_pos())
+                    {
+                        self.vision.selection = drag_rect_span(frame, start, current, X_SPAN);
+                    }
+                }
+                if response.drag_stopped() {
+                    self.vision.drag_start = None;
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn currency_positions_controls(&mut self, ui: &mut egui::Ui) {
         ui.label(
-            "Default method: capture a stash screenshot or load the comparison pattern, then \
-             click a currency and drag its square to its slot. The manual targets above remain \
-             the fallback.",
+            "Select a currency and drag its square on the left screenshot, or edit its \
+             coordinates below.",
         );
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    !self.busy && !self.update_busy,
-                    egui::Button::new("Capture stash screenshot"),
-                )
-                .clicked()
-            {
-                self.start_screenshot();
-            }
             if ui.button("Load saved image").clicked() {
                 let path = self
                     .calibration
@@ -913,105 +1065,6 @@ impl PoEApp {
                 ui.add(egui::DragValue::new(tab).range(0..=255));
             }
         });
-
-        let texture = self.vision.texture.clone();
-        let aspect = self
-            .vision
-            .image
-            .as_ref()
-            .map(|image| image.width as f32 / image.height.max(1) as f32)
-            .unwrap_or(1.8);
-        let mut width = ui.available_width().clamp(240.0, 900.0);
-        let mut height = width / aspect.max(0.1);
-        if height > 520.0 {
-            height = 520.0;
-            width = height * aspect.max(0.1);
-        }
-        let (response, painter) =
-            ui.allocate_painter(egui::vec2(width, height), egui::Sense::click_and_drag());
-        let frame = response.rect;
-        if let Some(texture) = &texture {
-            painter.image(
-                texture.id(),
-                frame,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
-        } else {
-            painter.rect_filled(
-                frame,
-                egui::CornerRadius::ZERO,
-                egui::Color32::from_gray(24),
-            );
-            painter.text(
-                frame.center(),
-                egui::Align2::CENTER_CENTER,
-                "Capture a stash screenshot or load the pattern image",
-                egui::FontId::proportional(14.0),
-                egui::Color32::GRAY,
-            );
-        }
-        for key in Calibration::currency_targets() {
-            if let Some(point) = self.vision.currency_positions.get(*key) {
-                let center = egui::pos2(
-                    frame.left() + point.x * frame.width(),
-                    frame.top() + point.y * frame.height(),
-                );
-                let selected = self.vision.selected_currency.as_deref() == Some(*key);
-                let size = if selected { 16.0 } else { 12.0 };
-                let square = egui::Rect::from_center_size(center, egui::vec2(size, size));
-                painter.rect_filled(
-                    square,
-                    egui::CornerRadius::ZERO,
-                    if selected {
-                        egui::Color32::YELLOW
-                    } else {
-                        egui::Color32::LIGHT_GREEN
-                    },
-                );
-                painter.text(
-                    center + egui::vec2(8.0, -8.0),
-                    egui::Align2::LEFT_BOTTOM,
-                    *key,
-                    egui::FontId::monospace(9.0),
-                    egui::Color32::WHITE,
-                );
-            }
-        }
-        if response.drag_started() {
-            if let Some(pointer) = response.interact_pointer_pos() {
-                if let Some(key) = hit_currency(frame, &self.vision.currency_positions, pointer) {
-                    self.vision.selected_currency = Some(key.clone());
-                    self.vision.currency_drag = Some(key);
-                } else {
-                    self.vision.currency_drag = None;
-                }
-            }
-        }
-        if response.dragged() {
-            if let (Some(key), Some(pointer)) = (
-                self.vision.currency_drag.clone(),
-                response.interact_pointer_pos(),
-            ) {
-                let point = NormPoint::new(
-                    (pointer.x - frame.left()) / frame.width().max(1.0),
-                    (pointer.y - frame.top()) / frame.height().max(1.0),
-                );
-                if point.is_valid() {
-                    self.vision.currency_positions.insert(key, point);
-                }
-            }
-        }
-        if response.drag_stopped() {
-            self.vision.currency_drag = None;
-        }
-        if response.clicked() {
-            if let Some(pointer) = response.interact_pointer_pos() {
-                if let Some(key) = hit_currency(frame, &self.vision.currency_positions, pointer) {
-                    self.vision.selected_currency = Some(key);
-                }
-            }
-        }
 
         egui::Grid::new("currency-layout-positions")
             .num_columns(3)
@@ -1110,9 +1163,10 @@ impl PoEApp {
         let resolved = resolve_relative(&self.calibration_path(), path);
         match CapturedImage::load_png(&resolved) {
             Ok(image) => {
+                let display = image.resized_fit(DISPLAY_TEXTURE_MAX_SIDE);
                 let color = egui::ColorImage::from_rgba_unmultiplied(
-                    [image.width as usize, image.height as usize],
-                    &image.to_rgba(),
+                    [display.width as usize, display.height as usize],
+                    &display.to_rgba(),
                 );
                 self.vision.texture = Some(self.ctx.load_texture(
                     "currency-layout-image",
@@ -1198,27 +1252,14 @@ impl PoEApp {
         }
     }
 
-    fn vision_editor(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Guard and tab switching");
+    fn guard_options(&mut self, ui: &mut egui::Ui) {
         ui.label(
-            "Use a screenshot from the Currency tab layout section. Open the stash on the tab \
-             you want, then drag rectangles here to configure the guard, strips, and tab \
-             templates. \
-             For a tab: draw its content grid and apply 'Tab content grid'; then draw the \
-             tab header and apply 'Tab selected template'. Switch to a different tab, capture \
-             again, and apply the same header rectangle as 'Tab unselected template'. Tab \
-             templates should include the icon or label, not just the blank tab shape.",
+            "Draw guard, strip, or tab-template rectangles on the screenshot at left. For a \
+             tab, draw its content grid and apply 'Tab content grid'; then draw the tab header \
+             and apply 'Tab selected template'. Switch to a different tab, capture again, and \
+             apply the same header rectangle as 'Tab unselected template'.",
         );
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    !self.busy && !self.update_busy,
-                    egui::Button::new("Capture screenshot"),
-                )
-                .clicked()
-            {
-                self.start_screenshot();
-            }
             if ui
                 .add_enabled(
                     !self.busy && !self.update_busy,
@@ -1234,156 +1275,6 @@ impl PoEApp {
         });
         if !self.vision.message.is_empty() {
             ui.label(&self.vision.message);
-        }
-
-        let texture = self.vision.texture.clone();
-        let image_size = self
-            .vision
-            .image
-            .as_ref()
-            .map(|image| (image.width as f32, image.height as f32));
-        if let (Some(texture), Some((image_width, image_height))) = (texture, image_size) {
-            let mut width = ui.available_width().clamp(240.0, 900.0);
-            let mut height = width * image_height / image_width.max(1.0);
-            if height > 520.0 {
-                height = 520.0;
-                width = height * image_width / image_height.max(1.0);
-            }
-            let (response, painter) =
-                ui.allocate_painter(egui::vec2(width, height), egui::Sense::click_and_drag());
-            let frame = response.rect;
-            painter.image(
-                texture.id(),
-                frame,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                egui::Color32::WHITE,
-            );
-            if self.vision.edit_layout {
-                if let Some(layout_rect) = self.vision.layout_rect {
-                    let overlay = rect_to_screen(frame, layout_rect);
-                    let layout_texture = self.vision.layout_texture.clone();
-                    let layout_slots = self.vision.layout_slots.clone();
-                    if let Some(texture) = &layout_texture {
-                        painter.image(
-                            texture.id(),
-                            overlay,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 150),
-                        );
-                    } else {
-                        painter.rect_filled(
-                            overlay,
-                            egui::CornerRadius::ZERO,
-                            egui::Color32::from_black_alpha(50),
-                        );
-                    }
-                    let stroke = egui::Stroke::new(2.0, egui::Color32::LIGHT_BLUE);
-                    painter.line_segment([overlay.left_top(), overlay.right_top()], stroke);
-                    painter.line_segment([overlay.right_top(), overlay.right_bottom()], stroke);
-                    painter.line_segment([overlay.right_bottom(), overlay.left_bottom()], stroke);
-                    painter.line_segment([overlay.left_bottom(), overlay.left_top()], stroke);
-                    for (key, slot) in &layout_slots {
-                        let point = egui::pos2(
-                            overlay.left() + slot.x * overlay.width(),
-                            overlay.top() + slot.y * overlay.height(),
-                        );
-                        let supported = matches!(
-                            key.as_str(),
-                            "transmute" | "alt" | "aug" | "regal" | "alch" | "scour" | "chaos"
-                        );
-                        painter.circle_filled(
-                            point,
-                            if supported { 4.0 } else { 2.5 },
-                            if supported {
-                                egui::Color32::YELLOW
-                            } else {
-                                egui::Color32::LIGHT_GREEN
-                            },
-                        );
-                        if supported {
-                            painter.text(
-                                point + egui::vec2(5.0, -3.0),
-                                egui::Align2::LEFT_BOTTOM,
-                                key,
-                                egui::FontId::monospace(9.0),
-                                egui::Color32::WHITE,
-                            );
-                        }
-                    }
-                    let handle = egui::Rect::from_min_size(
-                        overlay.right_bottom() - egui::vec2(12.0, 12.0),
-                        egui::vec2(12.0, 12.0),
-                    );
-                    painter.rect_filled(
-                        handle,
-                        egui::CornerRadius::ZERO,
-                        egui::Color32::LIGHT_BLUE,
-                    );
-                    if response.drag_started() {
-                        if let Some(pointer) = response.interact_pointer_pos() {
-                            let resize = handle.expand(4.0).contains(pointer);
-                            if resize || overlay.contains(pointer) {
-                                self.vision.layout_drag = Some(LayoutDrag {
-                                    start: pointer,
-                                    rect: layout_rect,
-                                    resize,
-                                });
-                            } else {
-                                self.vision.layout_drag = None;
-                            }
-                        }
-                    }
-                    if response.dragged() {
-                        if let (Some(drag), Some(current)) =
-                            (self.vision.layout_drag, response.interact_pointer_pos())
-                        {
-                            let dx = (current.x - drag.start.x) / frame.width().max(1.0);
-                            let dy = (current.y - drag.start.y) / frame.height().max(1.0);
-                            let mut rect = drag.rect;
-                            if drag.resize {
-                                rect.w = (rect.w + dx).clamp(0.05, (1.0 - rect.x).max(0.05));
-                                rect.h = (rect.h + dy).clamp(0.05, (1.0 - rect.y).max(0.05));
-                            } else {
-                                rect.x = (rect.x + dx).clamp(0.0, (1.0 - rect.w).max(0.0));
-                                rect.y = (rect.y + dy).clamp(0.0, (1.0 - rect.h).max(0.0));
-                            }
-                            self.vision.layout_rect = Some(rect);
-                        }
-                    }
-                    if response.drag_stopped() {
-                        self.vision.layout_drag = None;
-                    }
-                }
-            } else {
-                if response.drag_started() {
-                    self.vision.drag_start = response.interact_pointer_pos();
-                }
-                if response.dragged() {
-                    if let (Some(start), Some(current)) =
-                        (self.vision.drag_start, response.interact_pointer_pos())
-                    {
-                        self.vision.selection = drag_rect(frame, start, current);
-                    }
-                }
-                if response.drag_stopped() {
-                    self.vision.drag_start = None;
-                }
-                if let Some(selection) = self.vision.selection {
-                    let min = egui::pos2(
-                        frame.left() + selection.x * frame.width(),
-                        frame.top() + selection.y * frame.height(),
-                    );
-                    let max = egui::pos2(
-                        min.x + selection.w * frame.width(),
-                        min.y + selection.h * frame.height(),
-                    );
-                    let stroke = egui::Stroke::new(2.0, egui::Color32::YELLOW);
-                    painter.line_segment([min, egui::pos2(max.x, min.y)], stroke);
-                    painter.line_segment([egui::pos2(max.x, min.y), max], stroke);
-                    painter.line_segment([max, egui::pos2(min.x, max.y)], stroke);
-                    painter.line_segment([egui::pos2(min.x, max.y), min], stroke);
-                }
-            }
         }
 
         egui::ComboBox::from_label("Apply selection to")
@@ -2200,61 +2091,27 @@ impl PoEApp {
     }
 
     fn calibrate_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Calibration");
-        ui.label(format!(
-            "Primary: place currency squares on a stash screenshot or pattern. \
-             Fallback: focus Path of Exile, hover the requested slot, then press {}. \
-             Advanced guard and tab-switching setup is at the bottom.",
-            self.config.hotkeys.calibrate
-        ));
-        path_row(
-            ui,
-            "Calibration",
-            &mut self.calibration_path,
-            PathKind::File,
-            ".",
-        );
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_label("Target")
-                .selected_text(&self.target)
-                .show_ui(ui, |ui| {
-                    for target in Calibration::capturable_targets() {
-                        ui.selectable_value(&mut self.target, target.to_string(), *target);
-                    }
-                });
-            if ui
-                .add_enabled(
-                    !self.busy && !self.update_busy,
-                    egui::Button::new("Capture"),
-                )
-                .clicked()
-            {
-                self.start_calibration();
-            }
-            if ui.button("Reload").clicked() {
-                self.reload_calibration();
-            }
-        });
-        if self.busy {
-            ui.label("Waiting for F8...");
-        }
-        ui.separator();
-        self.currency_layout_editor(ui);
-        ui.separator();
-        ui.collapsing("Advanced: guard and tab switching", |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("vision-scroll")
-                .max_height(480.0)
-                .show(ui, |ui| {
-                    self.vision_editor(ui);
-                });
-        });
-        ui.collapsing("Calibration summary", |ui| {
-            if let Some(calibration) = &self.calibration {
-                ui.label(calibration_summary(calibration));
-            } else {
-                ui.label("No calibration loaded.");
-            }
+        ui.horizontal_top(|ui| {
+            let total_width = ui.available_width();
+            let left_width = (total_width * 0.5).clamp(220.0, 620.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_width, 0.0),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    ui.set_width(left_width);
+                    self.draw_calibrate_canvas(ui);
+                },
+            );
+            ui.separator();
+            ui.vertical(|ui| {
+                let height = ui.available_height().clamp(360.0, 720.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("calibrate-options")
+                    .max_height(height)
+                    .show(ui, |ui| {
+                        self.calibrate_options(ui);
+                    });
+            });
         });
     }
 
@@ -2702,16 +2559,6 @@ fn vision_target_label(target: VisionTarget) -> &'static str {
     }
 }
 
-fn rect_to_screen(frame: egui::Rect, rect: NormRect) -> egui::Rect {
-    egui::Rect::from_min_size(
-        egui::pos2(
-            frame.left() + rect.x * frame.width(),
-            frame.top() + rect.y * frame.height(),
-        ),
-        egui::vec2(rect.w * frame.width(), rect.h * frame.height()),
-    )
-}
-
 fn drag_rect(frame: egui::Rect, start: egui::Pos2, current: egui::Pos2) -> Option<NormRect> {
     let clamp = |point: egui::Pos2| {
         egui::pos2(
@@ -2731,6 +2578,18 @@ fn drag_rect(frame: egui::Rect, start: egui::Pos2, current: egui::Pos2) -> Optio
     let h = (max_y - min_y) / frame.height().max(1.0);
     let rect = NormRect::new(x, y, w, h);
     (w > 0.002 && h > 0.002 && rect.is_valid()).then_some(rect)
+}
+
+fn drag_rect_span(
+    frame: egui::Rect,
+    start: egui::Pos2,
+    current: egui::Pos2,
+    x_span: f32,
+) -> Option<NormRect> {
+    let mut rect = drag_rect(frame, start, current)?;
+    rect.x *= x_span;
+    rect.w *= x_span;
+    Some(rect)
 }
 
 fn save_crop(
@@ -2758,16 +2617,20 @@ fn save_crop(
     Ok(PathBuf::from("calibration-templates").join(filename))
 }
 
-fn hit_currency(
+fn hit_currency_span(
     frame: egui::Rect,
     positions: &BTreeMap<String, NormPoint>,
     pointer: egui::Pos2,
+    x_span: f32,
 ) -> Option<String> {
     let mut best: Option<(f32, String)> = None;
     for key in Calibration::currency_targets() {
         if let Some(point) = positions.get(*key) {
+            if point.x > x_span {
+                continue;
+            }
             let center = egui::pos2(
-                frame.left() + point.x * frame.width(),
+                frame.left() + point.x / x_span * frame.width(),
                 frame.top() + point.y * frame.height(),
             );
             let distance = center.distance(pointer);
@@ -3004,42 +2867,6 @@ fn doctor_report(cache: &Path, calibration: &Path, config_path: &Path) -> Result
         Err(error) => out.push_str(&format!("Hotkey config: {error}\n")),
     }
     Ok(out)
-}
-
-fn capture_calibration(
-    path: &Path,
-    target: &str,
-    config_path: &Path,
-) -> Result<Calibration, String> {
-    let mut calibration = if path.exists() {
-        Calibration::load(path).map_err(|error| error.to_string())?
-    } else {
-        Calibration::empty()
-    };
-    let config = AppConfig::load_or_default(config_path).map_err(|error| error.to_string())?;
-    let hotkeys = config.hotkeys.parse().map_err(|error| error.to_string())?;
-    let mut game = Win32Game::find(&calibration.game_title).map_err(|error| error.to_string())?;
-    game.apply_hotkeys(hotkeys);
-    let info = game.window_info().map_err(|error| error.to_string())?;
-    calibration.set_capture_size(info.client_width, info.client_height);
-    game.focus().map_err(|error| error.to_string())?;
-    let point = game
-        .capture_point(Duration::from_secs(20))
-        .map_err(|error| error.to_string())?;
-    if target == TARGET_PANEL {
-        let color = game
-            .sample_color(point)
-            .map_err(|error| error.to_string())?;
-        calibration
-            .set_panel(point, color)
-            .map_err(|error| error.to_string())?;
-    } else {
-        calibration
-            .set_target(target, point)
-            .map_err(|error| error.to_string())?;
-    }
-    calibration.save(path).map_err(|error| error.to_string())?;
-    Ok(calibration)
 }
 
 fn inspect_text(cache: &Path, text: &str) -> Result<String, String> {
