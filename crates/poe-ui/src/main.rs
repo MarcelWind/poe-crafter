@@ -3364,42 +3364,26 @@ fn path_labels(root: &BaseNode, path: &[usize]) -> String {
     labels.join(" / ")
 }
 
-fn draw_base_tree(ui: &mut egui::Ui, root: &BaseNode, path: &[usize]) -> Option<Vec<usize>> {
-    let mut action = None;
-    let mut node = root;
-    let mut prefix: Vec<usize> = Vec::new();
-    loop {
-        let selected = path.get(prefix.len()).copied();
-        ui.horizontal_wrapped(|ui| match selected {
-            Some(index) if index < node.children.len() => {
-                let child = &node.children[index];
-                if ui.selectable_label(true, &child.label).clicked() {
-                    action = Some(prefix.clone());
-                }
-            }
-            _ => {
-                for (index, child) in node.children.iter().enumerate() {
-                    if ui.selectable_label(false, &child.label).clicked() {
-                        let mut next = prefix.clone();
-                        next.push(index);
-                        action = Some(next);
-                    }
-                }
-            }
-        });
-        let Some(index) = selected else {
-            break;
-        };
-        let Some(child) = node.children.get(index) else {
-            break;
-        };
-        if child.children.is_empty() {
-            break;
-        }
-        prefix.push(index);
-        node = child;
+fn selected_base_display(selected_base: &str, leaf: &BaseLeaf) -> String {
+    if selected_base.is_empty() {
+        return "none".to_string();
     }
-    action
+    if selected_base == leaf.label {
+        return "no enchant".to_string();
+    }
+    let prefix = format!("{} — ", leaf.label);
+    selected_base
+        .strip_prefix(&prefix)
+        .unwrap_or(selected_base)
+        .to_string()
+}
+
+fn base_node_at<'a>(root: &'a BaseNode, path: &[usize]) -> Option<&'a BaseNode> {
+    let mut node = root;
+    for index in path {
+        node = node.children.get(*index)?;
+    }
+    Some(node)
 }
 
 struct BuilderState {
@@ -3847,9 +3831,6 @@ impl BuilderState {
         ui.horizontal(|ui| {
             ui.label("Search base");
             ui.text_edit_singleline(&mut self.base_query);
-            if ui.button("Clear").clicked() {
-                self.base_query.clear();
-            }
         });
         let variants = search_variants(self.base_query.trim());
         if !variants.is_empty() {
@@ -3911,33 +3892,52 @@ impl BuilderState {
                     }
                 });
         }
-        let action = draw_base_tree(ui, &self.base_tree, &self.base_path);
-        if let Some(path) = action {
-            self.set_base_path(path);
-        }
+        let selected_leaf = leaf_at(&self.base_tree, &self.base_path);
+        let selected_leaf_has_choices = selected_leaf.as_ref().is_some_and(|leaf| {
+            leaf.bases.len() > 1
+                || leaf
+                    .bases
+                    .iter()
+                    .any(|base| self.data.cluster_jewels.contains_key(base))
+        });
+        let mut class_action: Option<Vec<usize>> = None;
         let mut controls_shown = false;
-        if let Some(leaf) = self.base_leaf.clone() {
-            let cosmetic = self.cosmetic_bases(&leaf);
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Base item");
-                if !self.base_items_open {
-                    let label = if self.selected_base.is_empty() {
-                        "none".to_string()
-                    } else {
-                        self.selected_base.clone()
-                    };
-                    if ui.button(label).clicked() {
-                        self.base_items_open = true;
+
+        ui.horizontal_wrapped(|ui| {
+            let mut node = &self.base_tree;
+            let mut prefix = Vec::new();
+            for index in &self.base_path {
+                let Some(child) = node.children.get(*index) else {
+                    break;
+                };
+                if ui.selectable_label(true, &child.label).clicked() {
+                    class_action = Some(prefix.clone());
+                }
+                prefix.push(*index);
+                node = child;
+            }
+            if let Some(leaf) = &selected_leaf {
+                if selected_leaf_has_choices {
+                    let label = selected_base_display(&self.selected_base, leaf);
+                    if ui.selectable_label(true, label).clicked() {
+                        self.base_items_open = !self.base_items_open;
                     }
+                }
+                if !self.base_items_open {
                     ui.label("Item level");
                     ui.add(egui::DragValue::new(&mut self.plan.base.item_level).range(1..=100));
                     ui.checkbox(&mut self.plan.base.unrestricted, "Unrestricted");
                     controls_shown = true;
-                } else {
-                    ui.small("click a base to select it");
                 }
-            });
+            }
+        });
+
+        let class_changed = class_action.is_some();
+        if let Some(path) = class_action {
+            self.set_base_path(path);
+        } else if let Some(leaf) = &selected_leaf {
             if self.base_items_open {
+                let cosmetic = self.cosmetic_bases(leaf);
                 let mut chosen = None;
                 egui::ScrollArea::vertical()
                     .id_salt("builder_base_items")
@@ -3967,8 +3967,28 @@ impl BuilderState {
                 });
                 controls_shown = true;
             }
+        } else if let Some(node) = base_node_at(&self.base_tree, &self.base_path) {
+            let mut next = None;
+            ui.horizontal_wrapped(|ui| {
+                for (index, child) in node.children.iter().enumerate() {
+                    if ui.selectable_label(false, &child.label).clicked() {
+                        let mut path = self.base_path.clone();
+                        path.push(index);
+                        next = Some(path);
+                    }
+                }
+            });
+            if let Some(path) = next {
+                self.set_base_path(path);
+            }
+            ui.horizontal(|ui| {
+                ui.label("Item level");
+                ui.add(egui::DragValue::new(&mut self.plan.base.item_level).range(1..=100));
+                ui.checkbox(&mut self.plan.base.unrestricted, "Unrestricted");
+            });
+            controls_shown = true;
         }
-        if !controls_shown {
+        if !controls_shown && !class_changed {
             ui.horizontal(|ui| {
                 ui.label("Item level");
                 ui.add(egui::DragValue::new(&mut self.plan.base.item_level).range(1..=100));
