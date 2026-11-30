@@ -57,13 +57,13 @@ fn main() -> eframe::Result {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
-    Doctor,
-    Calibrate,
-    Inspect,
     Build,
     Plan,
     Run,
+    Inspect,
+    Calibrate,
     Settings,
+    Doctor,
 }
 
 enum WorkerMessage {
@@ -199,7 +199,7 @@ impl PoEApp {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let (sender, receiver) = channel();
         let mut app = Self {
-            tab: Tab::Doctor,
+            tab: Tab::Build,
             cache_path: "target/poe-data.msgpack".to_string(),
             calibration_path: Calibration::default_path().display().to_string(),
             delays_path: "delays.toml".to_string(),
@@ -2021,13 +2021,13 @@ impl eframe::App for PoEApp {
             .default_width(150.0)
             .show(ctx, |ui| {
                 ui.add_space(8.0);
-                ui.selectable_value(&mut self.tab, Tab::Doctor, "Doctor");
-                ui.selectable_value(&mut self.tab, Tab::Calibrate, "Calibrate");
-                ui.selectable_value(&mut self.tab, Tab::Inspect, "Inspect");
                 ui.selectable_value(&mut self.tab, Tab::Build, "Build");
                 ui.selectable_value(&mut self.tab, Tab::Plan, "Plan");
                 ui.selectable_value(&mut self.tab, Tab::Run, "Run");
+                ui.selectable_value(&mut self.tab, Tab::Inspect, "Inspect");
+                ui.selectable_value(&mut self.tab, Tab::Calibrate, "Calibrate");
                 ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
+                ui.selectable_value(&mut self.tab, Tab::Doctor, "Doctor");
                 ui.separator();
                 ui.small(format!("Emergency stop: {}", self.config.hotkeys.stop));
                 if let Some(calibration) = &self.calibration {
