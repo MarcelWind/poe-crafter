@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -10,11 +10,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use poe_craft::{
-    analytic_estimates, base_influences, bases_for_class, simulate, simulate_build,
-    supported_classes, AugmentMode, BaseSpec, BuildOptions, BuildPlan, Costs, Goal, OnFail,
-    PlanFile, PlanStep, Pool, Requirement, Simulator, Slot, StartRarity, StepAction, StepEstimate,
+    analytic_estimates, is_supported_base, simulate, simulate_build, AugmentMode, BaseSpec,
+    BuildOptions, BuildPlan, Costs, Goal, OnFail, PlanFile, PlanStep, Pool, Requirement, Simulator,
+    Slot, StartRarity, StepAction, StepEstimate,
 };
-use poe_data::{load_cache, PobData};
+use poe_data::{load_cache, BaseItem, PobData};
 use poe_input::{
     currency_tab_slots, currency_tab_supported_defaults, global_cursor_position, resolve_relative,
     AppConfig, Calibration, CapturedImage, CurrencyLayout, GridConfig, ImageGuard, ItemConfig,
@@ -2944,11 +2944,475 @@ fn inspect_text(cache: &Path, text: &str) -> Result<String, String> {
     Ok(out)
 }
 
+#[derive(Debug, Clone, Default)]
+struct BaseNode {
+    label: String,
+    item_class: Option<String>,
+    tags: Vec<String>,
+    bases: Vec<String>,
+    tag_sets: Vec<Vec<String>>,
+    children: Vec<BaseNode>,
+}
+
+impl BaseNode {
+    fn new(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            ..Default::default()
+        }
+    }
+
+    fn leaf(&self) -> Option<BaseLeaf> {
+        self.item_class.as_ref().map(|item_class| BaseLeaf {
+            label: self.label.clone(),
+            item_class: item_class.clone(),
+            tags: self.tags.clone(),
+            bases: self.bases.clone(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BaseLeaf {
+    label: String,
+    item_class: String,
+    tags: Vec<String>,
+    bases: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BaseChoice {
+    label: String,
+    tag: Option<String>,
+}
+
+fn is_tree_base(base: &BaseItem) -> bool {
+    (is_supported_base(base) || base.sub_type.as_deref() == Some("Cluster"))
+        && !base.name.starts_with("Random ")
+        && !(base.tags.len() == 1 && base.tags[0] == "default")
+}
+
+fn build_base_tree(data: &PobData) -> (BaseNode, BTreeMap<String, Vec<usize>>) {
+    let mut root = BaseNode::new("");
+    for base in data.bases.iter() {
+        if !is_tree_base(base) {
+            continue;
+        }
+        let category = base_category(base);
+        if category == "Other" {
+            continue;
+        }
+        let subtype = armour_subtype(&base.tags);
+        if category == "Jewels"
+            && !matches!(
+                jewel_group(base),
+                "Base Jewel" | "Abyss Jewel" | "Cluster Jewel"
+            )
+        {
+            continue;
+        }
+        if matches!(category, "Helmets" | "Gloves" | "Boots" | "Body Armours") && subtype.is_none()
+        {
+            continue;
+        }
+        if category == "Offhand" && base.item_class == "Shield" && subtype.is_none() {
+            continue;
+        }
+        let path = base_tree_path(base, category, subtype);
+        let mut node = &mut root;
+        for label in &path {
+            let index = match node.children.iter().position(|child| &child.label == label) {
+                Some(index) => index,
+                None => {
+                    node.children.push(BaseNode::new(label.clone()));
+                    node.children.len() - 1
+                }
+            };
+            node = &mut node.children[index];
+        }
+        if node.item_class.is_none() {
+            node.item_class = Some(base.item_class.clone());
+        }
+        node.bases.push(base.name.clone());
+        node.tag_sets.push(base.tags.clone());
+    }
+    finalize_base_tree(&mut root);
+    sort_base_tree(&mut root, true);
+    let mut base_paths = BTreeMap::new();
+    collect_base_paths(&root, &mut Vec::new(), &mut base_paths);
+    (root, base_paths)
+}
+
+fn collect_base_paths(
+    node: &BaseNode,
+    prefix: &mut Vec<usize>,
+    out: &mut BTreeMap<String, Vec<usize>>,
+) {
+    if node.item_class.is_some() {
+        for name in &node.bases {
+            out.insert(name.clone(), prefix.clone());
+        }
+        return;
+    }
+    for (index, child) in node.children.iter().enumerate() {
+        prefix.push(index);
+        collect_base_paths(child, prefix, out);
+        prefix.pop();
+    }
+}
+
+fn base_tree_path(base: &BaseItem, category: &str, subtype: Option<&str>) -> Vec<String> {
+    if category == "Weapons" {
+        return vec![
+            "Weapons".to_string(),
+            weapon_handedness(base).to_string(),
+            weapon_class_label(base),
+        ];
+    }
+    if category == "Jewels" {
+        return vec![
+            "Jewels".to_string(),
+            jewel_group(base).to_string(),
+            base.name.clone(),
+        ];
+    }
+    let label = match subtype {
+        Some(subtype) => format!("{} ({subtype})", base.item_class),
+        None => base.item_class.clone(),
+    };
+    match category {
+        "Offhand" if base.item_class == "Shield" => {
+            vec!["Offhand".to_string(), "Shield".to_string(), label]
+        }
+        _ => vec![category.to_string(), label],
+    }
+}
+
+fn weapon_handedness(base: &BaseItem) -> &'static str {
+    let has = |tag: &str| base.tags.iter().any(|entry| entry == tag);
+    if has("two_hand_weapon")
+        || has("twohand")
+        || base.item_class.contains("Two Handed")
+        || matches!(base.item_class.as_str(), "Bow" | "Staff")
+    {
+        "Two-Handed"
+    } else {
+        "One-Handed"
+    }
+}
+
+fn weapon_class_label(base: &BaseItem) -> String {
+    match base.sub_type.as_deref() {
+        Some("Rune Dagger") => "Rune Dagger".to_string(),
+        Some("Warstaff") => "Warstaff".to_string(),
+        Some("Thrusting") => "Thrusting Sword".to_string(),
+        Some(other) => format!("{} ({other})", base.item_class),
+        None => base.item_class.clone(),
+    }
+}
+
+fn jewel_group(base: &BaseItem) -> &'static str {
+    match base.sub_type.as_deref() {
+        Some("Abyss") => "Abyss Jewel",
+        Some("Cluster") => "Cluster Jewel",
+        Some("Timeless") => "Timeless Jewel",
+        Some("Charm") => "Charms",
+        _ if base
+            .tags
+            .iter()
+            .any(|tag| tag == "strjewel" || tag == "dexjewel" || tag == "intjewel") =>
+        {
+            "Base Jewel"
+        }
+        _ => "Other Jewels",
+    }
+}
+
+fn is_weapon_class(item_class: &str) -> bool {
+    [
+        "Sword",
+        "Axe",
+        "Mace",
+        "Claw",
+        "Dagger",
+        "Wand",
+        "Bow",
+        "Staff",
+        "Sceptre",
+        "Fishing Rod",
+    ]
+    .iter()
+    .any(|needle| item_class.contains(needle))
+}
+
+fn base_category(base: &BaseItem) -> &'static str {
+    let has = |tag: &str| base.tags.iter().any(|entry| entry == tag);
+    if has("amulet") || has("belt") || has("ring") {
+        "Jewelry"
+    } else if has("helmet") {
+        "Helmets"
+    } else if has("gloves") {
+        "Gloves"
+    } else if has("boots") {
+        "Boots"
+    } else if has("body_armour") {
+        "Body Armours"
+    } else if has("shield") || has("quiver") {
+        "Offhand"
+    } else if has("jewel") || base.item_class.contains("Jewel") {
+        "Jewels"
+    } else if has("weapon")
+        || has("one_hand_weapon")
+        || has("two_hand_weapon")
+        || is_weapon_class(&base.item_class)
+    {
+        "Weapons"
+    } else {
+        "Other"
+    }
+}
+
+fn armour_subtype(tags: &[String]) -> Option<&'static str> {
+    let has = |tag: &str| tags.iter().any(|entry| entry == tag);
+    if has("focus_can_roll_minion_modifiers") {
+        Some("MINION")
+    } else if has("str_dex_int_armour") {
+        Some("STR/DEX/INT")
+    } else if has("str_dex_armour") {
+        Some("STR/DEX")
+    } else if has("str_int_armour") {
+        Some("STR/INT")
+    } else if has("dex_int_armour") {
+        Some("DEX/INT")
+    } else if has("str_armour") {
+        Some("STR")
+    } else if has("dex_armour") {
+        Some("DEX")
+    } else if has("int_armour") {
+        Some("INT")
+    } else {
+        None
+    }
+}
+
+fn finalize_base_tree(node: &mut BaseNode) {
+    if node.item_class.is_some() {
+        let mut sets = node.tag_sets.iter();
+        if let Some(first) = sets.next() {
+            let mut intersection: BTreeSet<String> = first.iter().cloned().collect();
+            for tags in sets {
+                let set: BTreeSet<&String> = tags.iter().collect();
+                intersection.retain(|tag| set.contains(tag));
+            }
+            node.tags = if intersection.is_empty() {
+                first.clone()
+            } else {
+                intersection.into_iter().collect()
+            };
+        }
+        node.tag_sets.clear();
+        node.bases.sort();
+        node.bases.dedup();
+    }
+    for child in &mut node.children {
+        finalize_base_tree(child);
+    }
+}
+
+fn sort_base_tree(node: &mut BaseNode, root: bool) {
+    if root {
+        node.children
+            .sort_by_key(|child| (top_level_rank(&child.label), child.label.clone()));
+    } else {
+        node.children
+            .sort_by_key(|child| (subtype_rank(&child.label), child.label.clone()));
+    }
+    for child in &mut node.children {
+        sort_base_tree(child, false);
+    }
+}
+
+fn top_level_rank(label: &str) -> u8 {
+    match label {
+        "Jewelry" => 0,
+        "Helmets" => 1,
+        "Gloves" => 2,
+        "Boots" => 3,
+        "Body Armours" => 4,
+        "Offhand" => 5,
+        "Weapons" => 6,
+        "Jewels" => 7,
+        _ => 8,
+    }
+}
+
+fn subtype_rank(label: &str) -> u8 {
+    let Some(start) = label.find('(') else {
+        return 9;
+    };
+    match label[start + 1..].trim_end_matches(')') {
+        "STR" => 0,
+        "STR/DEX" => 1,
+        "STR/INT" => 2,
+        "STR/DEX/INT" => 3,
+        "DEX" => 4,
+        "DEX/INT" => 5,
+        "INT" => 6,
+        "MINION" => 7,
+        _ => 9,
+    }
+}
+
+fn leaf_at(root: &BaseNode, path: &[usize]) -> Option<BaseLeaf> {
+    let mut node = root;
+    for index in path {
+        node = node.children.get(*index)?;
+    }
+    node.leaf()
+}
+
+fn first_leaf(node: &BaseNode, prefix: &mut Vec<usize>) -> Option<(Vec<usize>, BaseLeaf)> {
+    if let Some(leaf) = node.leaf() {
+        return Some((prefix.clone(), leaf));
+    }
+    for (index, child) in node.children.iter().enumerate() {
+        prefix.push(index);
+        if let Some(found) = first_leaf(child, prefix) {
+            return Some(found);
+        }
+        prefix.pop();
+    }
+    None
+}
+
+fn find_leaf_by_class_tags(
+    root: &BaseNode,
+    item_class: &str,
+    tags: &[String],
+) -> Option<(Vec<usize>, BaseLeaf)> {
+    let mut candidates = Vec::new();
+    collect_leaves(root, &mut Vec::new(), &mut candidates);
+    let target: BTreeSet<&String> = tags.iter().collect();
+    let mut best: Option<(isize, Vec<usize>, BaseLeaf)> = None;
+    for (path, leaf) in candidates {
+        if leaf.item_class != item_class {
+            continue;
+        }
+        let overlap = leaf.tags.iter().filter(|tag| target.contains(tag)).count();
+        let extra = leaf.tags.len().saturating_sub(overlap);
+        let score = overlap as isize - extra as isize;
+        if best
+            .as_ref()
+            .is_none_or(|(best_score, _, _)| score > *best_score)
+        {
+            best = Some((score, path, leaf));
+        }
+    }
+    best.map(|(_, path, leaf)| (path, leaf))
+}
+
+fn collect_leaves(node: &BaseNode, prefix: &mut Vec<usize>, out: &mut Vec<(Vec<usize>, BaseLeaf)>) {
+    if let Some(leaf) = node.leaf() {
+        out.push((prefix.clone(), leaf));
+        return;
+    }
+    for (index, child) in node.children.iter().enumerate() {
+        prefix.push(index);
+        collect_leaves(child, prefix, out);
+        prefix.pop();
+    }
+}
+
+fn search_key(text: &str) -> String {
+    text.to_ascii_lowercase()
+        .replace('z', "s")
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .collect()
+}
+
+fn search_variants(text: &str) -> Vec<String> {
+    let key = search_key(text);
+    if key.is_empty() {
+        return Vec::new();
+    }
+    let mut variants = vec![key.clone()];
+    if let Some(stem) = key.strip_suffix("ves") {
+        variants.push(format!("{stem}ff"));
+    }
+    if let Some(stem) = key.strip_suffix("es") {
+        variants.push(stem.to_string());
+    }
+    if let Some(stem) = key.strip_suffix('s') {
+        variants.push(stem.to_string());
+    }
+    variants.sort();
+    variants.dedup();
+    variants
+}
+
+fn path_labels(root: &BaseNode, path: &[usize]) -> String {
+    let mut node = root;
+    let mut labels = Vec::new();
+    for index in path {
+        let Some(child) = node.children.get(*index) else {
+            break;
+        };
+        labels.push(child.label.clone());
+        node = child;
+    }
+    labels.join(" / ")
+}
+
+fn draw_base_tree(ui: &mut egui::Ui, root: &BaseNode, path: &[usize]) -> Option<Vec<usize>> {
+    let mut action = None;
+    let mut node = root;
+    let mut prefix: Vec<usize> = Vec::new();
+    loop {
+        let selected = path.get(prefix.len()).copied();
+        ui.horizontal_wrapped(|ui| match selected {
+            Some(index) if index < node.children.len() => {
+                let child = &node.children[index];
+                if ui.selectable_label(true, &child.label).clicked() {
+                    action = Some(prefix.clone());
+                }
+            }
+            _ => {
+                for (index, child) in node.children.iter().enumerate() {
+                    if ui.selectable_label(false, &child.label).clicked() {
+                        let mut next = prefix.clone();
+                        next.push(index);
+                        action = Some(next);
+                    }
+                }
+            }
+        });
+        let Some(index) = selected else {
+            break;
+        };
+        let Some(child) = node.children.get(index) else {
+            break;
+        };
+        if child.children.is_empty() {
+            break;
+        }
+        prefix.push(index);
+        node = child;
+    }
+    action
+}
+
 struct BuilderState {
     data: Arc<PobData>,
     plan: BuildPlan,
-    class: String,
-    base_name: String,
+    base_tree: BaseNode,
+    base_paths: BTreeMap<String, Vec<usize>>,
+    base_path: Vec<usize>,
+    base_leaf: Option<BaseLeaf>,
+    selected_base: String,
+    selected_cluster_tag: Option<String>,
+    base_items_open: bool,
+    base_dirty: bool,
     base_query: String,
     mod_query: String,
     mod_slot: Slot,
@@ -2964,24 +3428,28 @@ struct BuilderState {
 
 impl BuilderState {
     fn new(data: Arc<PobData>) -> Self {
-        let classes = supported_classes(&data);
-        let class = classes
-            .first()
-            .cloned()
-            .unwrap_or_else(|| "Ring".to_string());
-        let bases = bases_for_class(&data, &class);
-        let base_name = bases
-            .first()
-            .map(|base| base.name.clone())
+        let (base_tree, base_paths) = build_base_tree(&data);
+        let mut prefix = Vec::new();
+        let (base_path, base_leaf) = match first_leaf(&base_tree, &mut prefix) {
+            Some((path, leaf)) => (path, Some(leaf)),
+            None => (Vec::new(), None),
+        };
+        let (item_class, tags) = base_leaf
+            .as_ref()
+            .map(|leaf| (Some(leaf.item_class.clone()), leaf.tags.clone()))
+            .unwrap_or((None, vec![]));
+        let selected_base = base_leaf
+            .as_ref()
+            .and_then(|leaf| leaf.bases.first().cloned())
             .unwrap_or_default();
         let plan = BuildPlan {
             schema: 2,
             name: "New plan".to_string(),
             start: StartRarity::Normal,
             base: BaseSpec {
-                item_class: Some(class.clone()),
-                base_names: vec![base_name.clone()],
-                tags: vec![],
+                item_class,
+                base_names: vec![],
+                tags,
                 item_level: 86,
                 unrestricted: false,
                 influences: vec![],
@@ -3001,8 +3469,14 @@ impl BuilderState {
         let mut state = Self {
             data,
             plan,
-            class,
-            base_name,
+            base_tree,
+            base_paths,
+            base_path,
+            base_leaf,
+            selected_base,
+            selected_cluster_tag: None,
+            base_items_open: false,
+            base_dirty: false,
             base_query: String::new(),
             mod_query: String::new(),
             mod_slot: Slot::Prefix,
@@ -3020,23 +3494,155 @@ impl BuilderState {
     }
 
     fn load_plan(&mut self, plan: BuildPlan) {
-        self.class = plan
-            .base
-            .item_class
-            .clone()
-            .unwrap_or_else(|| self.class.clone());
-        self.base_name = plan
-            .base
-            .base_names
-            .first()
-            .cloned()
-            .unwrap_or_else(|| self.base_name.clone());
         self.base_query.clear();
         self.active_step = 0;
         self.plan = plan;
+        self.base_dirty = false;
         self.base_key = base_key(&self.plan);
+        self.select_base_from_plan();
+        self.sync_cosmetic_from_plan();
+        self.base_items_open = false;
+        if self.plan.base.base_names.is_empty() && self.plan.base.tags.is_empty() {
+            self.base_dirty = true;
+        }
+        self.sync_base();
         self.output = "Loaded schema 2 plan.".to_string();
         self.rebuild_pool();
+    }
+
+    fn select_base_from_plan(&mut self) {
+        if let Some(name) = self.plan.base.base_names.first() {
+            if let Some(path) = self.base_paths.get(name).cloned() {
+                if let Some(leaf) = leaf_at(&self.base_tree, &path) {
+                    self.base_path = path;
+                    self.selected_base = name.clone();
+                    self.base_leaf = Some(leaf);
+                    return;
+                }
+            }
+        }
+        if let Some(class) = &self.plan.base.item_class {
+            if let Some((path, leaf)) =
+                find_leaf_by_class_tags(&self.base_tree, class, &self.plan.base.tags)
+            {
+                self.selected_base = leaf.bases.first().cloned().unwrap_or_default();
+                self.base_path = path;
+                self.base_leaf = Some(leaf);
+                return;
+            }
+        }
+        let mut prefix = Vec::new();
+        if let Some((path, leaf)) = first_leaf(&self.base_tree, &mut prefix) {
+            self.selected_base = leaf.bases.first().cloned().unwrap_or_default();
+            self.base_path = path;
+            self.base_leaf = Some(leaf);
+        }
+    }
+
+    fn set_base_path(&mut self, path: Vec<usize>) {
+        self.set_base_selection(path, None);
+    }
+
+    fn set_base_selection(&mut self, path: Vec<usize>, base: Option<String>) {
+        self.base_path = path;
+        self.base_items_open = false;
+        self.selected_cluster_tag = None;
+        if let Some(leaf) = leaf_at(&self.base_tree, &self.base_path) {
+            if let Some((label, tag)) = self.default_cluster_choice(&leaf) {
+                self.selected_base = label;
+                self.selected_cluster_tag = Some(tag);
+            } else {
+                self.selected_base = base
+                    .filter(|name| leaf.bases.contains(name))
+                    .or_else(|| leaf.bases.first().cloned())
+                    .unwrap_or_default();
+            }
+            self.base_leaf = Some(leaf);
+            self.base_dirty = true;
+        }
+        self.sync_base();
+    }
+
+    fn default_cluster_choice(&self, leaf: &BaseLeaf) -> Option<(String, String)> {
+        for base in &leaf.bases {
+            if let Some(cluster) = self.data.cluster_jewels.get(base) {
+                if let Some(skill) = cluster.skills.first() {
+                    let enchant = skill
+                        .enchant
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| skill.name.clone());
+                    return Some((format!("{base} — {enchant}"), skill.tag.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    fn sync_cosmetic_from_plan(&mut self) {
+        self.selected_cluster_tag = None;
+        let Some(leaf) = self.base_leaf.clone() else {
+            return;
+        };
+        for base in &leaf.bases {
+            if let Some(cluster) = self.data.cluster_jewels.get(base) {
+                if let Some(skill) = cluster
+                    .skills
+                    .iter()
+                    .find(|skill| self.plan.base.tags.contains(&skill.tag))
+                {
+                    self.selected_cluster_tag = Some(skill.tag.clone());
+                    let enchant = skill
+                        .enchant
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| skill.name.clone());
+                    self.selected_base = format!("{base} — {enchant}");
+                    return;
+                }
+            }
+        }
+        self.selected_base = leaf.bases.first().cloned().unwrap_or_default();
+    }
+
+    fn cosmetic_bases(&self, leaf: &BaseLeaf) -> Vec<BaseChoice> {
+        let mut choices = Vec::new();
+        for base in &leaf.bases {
+            choices.push(BaseChoice {
+                label: base.clone(),
+                tag: None,
+            });
+            if let Some(cluster) = self.data.cluster_jewels.get(base) {
+                for skill in &cluster.skills {
+                    let enchant = skill
+                        .enchant
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| skill.name.clone());
+                    choices.push(BaseChoice {
+                        label: format!("{base} — {enchant}"),
+                        tag: Some(skill.tag.clone()),
+                    });
+                }
+            }
+        }
+        choices
+    }
+
+    fn set_cosmetic_base(&mut self, choice: BaseChoice) {
+        let previous_tag = self.selected_cluster_tag.clone();
+        self.selected_base = choice.label;
+        self.selected_cluster_tag = choice.tag;
+        self.base_items_open = false;
+        let cluster_leaf = self.base_leaf.as_ref().is_some_and(|leaf| {
+            leaf.bases
+                .iter()
+                .any(|base| self.data.cluster_jewels.contains_key(base))
+        });
+        if cluster_leaf && (self.selected_cluster_tag.is_some() || previous_tag.is_some()) {
+            self.base_dirty = true;
+            self.sync_base();
+        }
     }
 
     fn rebuild_pool(&mut self) {
@@ -3054,21 +3660,21 @@ impl BuilderState {
     }
 
     fn sync_base(&mut self) {
-        self.plan.base.item_class = Some(self.class.clone());
-        self.plan.base.base_names = if self.base_name.is_empty() {
-            vec![]
-        } else {
-            vec![self.base_name.clone()]
-        };
-        let supported = bases_for_class(&self.data, &self.class)
-            .into_iter()
-            .find(|base| base.name == self.base_name)
-            .map(base_influences)
-            .unwrap_or_default();
-        self.plan
-            .base
-            .influences
-            .retain(|influence| supported.contains(influence));
+        if self.base_dirty {
+            if let Some(leaf) = &self.base_leaf {
+                let mut tags = leaf.tags.clone();
+                if let Some(tag) = &self.selected_cluster_tag {
+                    if !tags.contains(tag) {
+                        tags.push(tag.clone());
+                    }
+                }
+                self.plan.base.item_class = Some(leaf.item_class.clone());
+                self.plan.base.base_names.clear();
+                self.plan.base.tags = tags;
+                self.plan.base.influences.clear();
+            }
+            self.base_dirty = false;
+        }
         let key = base_key(&self.plan);
         if key != self.base_key {
             self.base_key = key;
@@ -3195,110 +3801,7 @@ impl BuilderState {
         self.output = format!("Saved {}\n{}", path.display(), self.output);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, plan_path: &str) {
-        ui.heading("Base");
-        let classes = supported_classes(&self.data);
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("builder_class")
-                .selected_text(&self.class)
-                .show_ui(ui, |ui| {
-                    for class in &classes {
-                        if ui
-                            .selectable_value(&mut self.class, class.clone(), class)
-                            .clicked()
-                        {
-                            self.base_query.clear();
-                        }
-                    }
-                });
-            ui.label("Base");
-            ui.text_edit_singleline(&mut self.base_query);
-            if ui.button("Clear").clicked() {
-                self.base_query.clear();
-            }
-        });
-        let bases = bases_for_class(&self.data, &self.class);
-        if !bases.iter().any(|base| base.name == self.base_name) {
-            self.base_name = bases
-                .first()
-                .map(|base| base.name.clone())
-                .unwrap_or_default();
-        }
-        let needle = self.base_query.to_ascii_lowercase();
-        let matches = bases
-            .iter()
-            .filter(|base| needle.is_empty() || base.name.to_ascii_lowercase().contains(&needle))
-            .take(24)
-            .collect::<Vec<_>>();
-        egui::ScrollArea::vertical()
-            .id_salt("builder_bases")
-            .max_height(120.0)
-            .show(ui, |ui| {
-                for base in matches {
-                    if ui
-                        .selectable_label(self.base_name == base.name, &base.name)
-                        .clicked()
-                    {
-                        self.base_name = base.name.clone();
-                    }
-                }
-            });
-        ui.horizontal(|ui| {
-            ui.label("Selected");
-            ui.monospace(if self.base_name.is_empty() {
-                "none"
-            } else {
-                self.base_name.as_str()
-            });
-            ui.label("Item level");
-            ui.add(egui::DragValue::new(&mut self.plan.base.item_level).range(1..=100));
-            ui.checkbox(&mut self.plan.base.unrestricted, "Unrestricted");
-        });
-        let base = bases
-            .iter()
-            .find(|base| base.name == self.base_name)
-            .copied();
-        if let Some(base) = base {
-            let supported = base_influences(base);
-            if !supported.is_empty() {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Influences (max 2)");
-                    for influence in supported {
-                        let mut checked = self.plan.base.influences.contains(&influence);
-                        if ui.checkbox(&mut checked, influence.display()).changed() {
-                            if checked {
-                                if self.plan.base.influences.len() < 2 {
-                                    self.plan.base.influences.push(influence);
-                                }
-                            } else {
-                                self.plan
-                                    .base
-                                    .influences
-                                    .retain(|entry| *entry != influence);
-                            }
-                        }
-                    }
-                });
-            }
-        }
-        self.sync_base();
-        if self.plan.base.influences.len() > 2 {
-            self.plan.base.influences.truncate(2);
-        }
-        if !self.plan.base.influences.is_empty() {
-            ui.small(format!(
-                "Influences: {}",
-                self.plan
-                    .base
-                    .influences
-                    .iter()
-                    .map(|influence| influence.display())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-
-        ui.separator();
+    fn plan_settings_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Plan");
         ui.horizontal_wrapped(|ui| {
             ui.label("Name");
@@ -3335,6 +3838,162 @@ impl BuilderState {
             ui.label("transmute");
             ui.add(egui::DragValue::new(&mut self.plan.costs.transmute).speed(0.01));
         });
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, plan_path: &str) {
+        self.plan_settings_ui(ui);
+        ui.separator();
+        ui.heading("Base");
+        ui.horizontal(|ui| {
+            ui.label("Search base");
+            ui.text_edit_singleline(&mut self.base_query);
+            if ui.button("Clear").clicked() {
+                self.base_query.clear();
+            }
+        });
+        let variants = search_variants(self.base_query.trim());
+        if !variants.is_empty() {
+            let mut hits: Vec<(String, Vec<usize>, Option<String>)> = self
+                .base_paths
+                .iter()
+                .filter(|(name, _)| {
+                    variants
+                        .iter()
+                        .any(|variant| search_key(name).contains(variant))
+                })
+                .take(12)
+                .map(|(name, path)| {
+                    (
+                        format!("{name}  ->  {}", path_labels(&self.base_tree, path)),
+                        path.clone(),
+                        Some(name.clone()),
+                    )
+                })
+                .collect();
+            let mut leaves = Vec::new();
+            collect_leaves(&self.base_tree, &mut Vec::new(), &mut leaves);
+            hits.extend(
+                leaves
+                    .iter()
+                    .filter(|(path, leaf)| {
+                        let haystack = format!(
+                            "{} {} {}",
+                            path_labels(&self.base_tree, path),
+                            leaf.label,
+                            leaf.item_class
+                        );
+                        variants
+                            .iter()
+                            .any(|variant| search_key(&haystack).contains(variant))
+                    })
+                    .take(12)
+                    .map(|(path, leaf)| {
+                        (
+                            format!(
+                                "{} (class)  ->  {}",
+                                leaf.label,
+                                path_labels(&self.base_tree, path)
+                            ),
+                            path.clone(),
+                            None,
+                        )
+                    }),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("builder_base_search")
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    for (label, path, base) in hits {
+                        if ui.selectable_label(false, label).clicked() {
+                            self.set_base_selection(path, base);
+                            self.base_query.clear();
+                        }
+                    }
+                });
+        }
+        let action = draw_base_tree(ui, &self.base_tree, &self.base_path);
+        if let Some(path) = action {
+            self.set_base_path(path);
+        }
+        let mut controls_shown = false;
+        if let Some(leaf) = self.base_leaf.clone() {
+            let cosmetic = self.cosmetic_bases(&leaf);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Base item");
+                if !self.base_items_open {
+                    let label = if self.selected_base.is_empty() {
+                        "none".to_string()
+                    } else {
+                        self.selected_base.clone()
+                    };
+                    if ui.button(label).clicked() {
+                        self.base_items_open = true;
+                    }
+                    ui.label("Item level");
+                    ui.add(egui::DragValue::new(&mut self.plan.base.item_level).range(1..=100));
+                    ui.checkbox(&mut self.plan.base.unrestricted, "Unrestricted");
+                    controls_shown = true;
+                } else {
+                    ui.small("click a base to select it");
+                }
+            });
+            if self.base_items_open {
+                let mut chosen = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("builder_base_items")
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for choice in cosmetic {
+                                if ui
+                                    .selectable_label(
+                                        self.selected_base == choice.label,
+                                        &choice.label,
+                                    )
+                                    .clicked()
+                                {
+                                    chosen = Some(choice);
+                                }
+                            }
+                        });
+                    });
+                if let Some(choice) = chosen {
+                    self.set_cosmetic_base(choice);
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Item level");
+                    ui.add(egui::DragValue::new(&mut self.plan.base.item_level).range(1..=100));
+                    ui.checkbox(&mut self.plan.base.unrestricted, "Unrestricted");
+                });
+                controls_shown = true;
+            }
+        }
+        if !controls_shown {
+            ui.horizontal(|ui| {
+                ui.label("Item level");
+                ui.add(egui::DragValue::new(&mut self.plan.base.item_level).range(1..=100));
+                ui.checkbox(&mut self.plan.base.unrestricted, "Unrestricted");
+            });
+        }
+        if !self.plan.base.base_names.is_empty() {
+            ui.small(format!(
+                "Plan uses specific base: {} (select a class to switch)",
+                self.plan.base.base_names.join(", ")
+            ));
+        }
+        if !self.plan.base.influences.is_empty() {
+            ui.small(format!(
+                "Loaded influences: {} (select a class to clear)",
+                self.plan
+                    .base
+                    .influences
+                    .iter()
+                    .map(|influence| influence.display())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        self.sync_base();
 
         ui.separator();
         ui.heading("Steps");
@@ -3611,9 +4270,10 @@ fn all_step_actions() -> [StepAction; 9] {
 
 fn base_key(plan: &BuildPlan) -> String {
     format!(
-        "{:?}|{:?}|{}|{}|{:?}",
+        "{:?}|{:?}|{:?}|{}|{}|{:?}",
         plan.base.item_class,
         plan.base.base_names,
+        plan.base.tags,
         plan.base.item_level,
         plan.base.unrestricted,
         plan.base.influences
@@ -4101,4 +4761,319 @@ fn format_report(report: &SessionReport) -> String {
         out.push_str(&format!("Warning: {warning}\n"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use poe_data::{ClusterJewel, ClusterSkill};
+
+    fn base(name: &str, item_class: &str, sub_type: Option<&str>, tags: &[&str]) -> BaseItem {
+        BaseItem {
+            name: name.to_string(),
+            item_class: item_class.to_string(),
+            sub_type: sub_type.map(str::to_string),
+            tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            influence_tags: BTreeMap::new(),
+            implicit_mod_types: vec![],
+            implicit_ids: vec![],
+            level_req: None,
+            str_req: None,
+            dex_req: None,
+            int_req: None,
+        }
+    }
+
+    fn data() -> PobData {
+        PobData {
+            bases: vec![
+                base("Lapis Amulet", "Amulet", None, &["amulet", "default"]),
+                base(
+                    "Titanium Spirit Shield",
+                    "Shield",
+                    None,
+                    &["armour", "default", "shield", "int_armour", "int_shield"],
+                ),
+                base(
+                    "Twig Spirit Shield",
+                    "Shield",
+                    Some("Energy Shield"),
+                    &["armour", "default", "focus", "int_armour", "shield"],
+                ),
+                base(
+                    "Bone Spirit Shield",
+                    "Shield",
+                    Some("Energy Shield"),
+                    &[
+                        "armour",
+                        "default",
+                        "focus",
+                        "focus_can_roll_minion_modifiers",
+                        "int_armour",
+                        "shield",
+                    ],
+                ),
+                base(
+                    "Iron Gauntlets",
+                    "Gloves",
+                    Some("Armour"),
+                    &["armour", "default", "gloves", "str_armour"],
+                ),
+                base(
+                    "Zealot Gloves",
+                    "Gloves",
+                    Some("Armour"),
+                    &["armour", "default", "gloves", "str_dex_armour"],
+                ),
+                base(
+                    "Sharktooth Arrow Quiver",
+                    "Quiver",
+                    None,
+                    &["default", "quiver"],
+                ),
+                base("Rugged Quiver", "Quiver", None, &["default", "quiver"]),
+                base(
+                    "Bastard Sword",
+                    "Two Handed Sword",
+                    None,
+                    &["default", "sword", "two_hand_weapon", "twohand", "weapon"],
+                ),
+                base(
+                    "Fiend Dagger",
+                    "Dagger",
+                    None,
+                    &[
+                        "attack_dagger",
+                        "dagger",
+                        "default",
+                        "one_hand_weapon",
+                        "onehand",
+                        "weapon",
+                    ],
+                ),
+                base(
+                    "Boot Blade",
+                    "Dagger",
+                    Some("Rune Dagger"),
+                    &["dagger", "default", "one_hand_weapon", "onehand", "weapon"],
+                ),
+                base(
+                    "Primitive Staff",
+                    "Staff",
+                    None,
+                    &["default", "staff", "two_hand_weapon", "twohand", "weapon"],
+                ),
+                base(
+                    "Iron Staff",
+                    "Staff",
+                    Some("Warstaff"),
+                    &[
+                        "attack_staff",
+                        "default",
+                        "staff",
+                        "two_hand_weapon",
+                        "twohand",
+                        "warstaff",
+                        "weapon",
+                    ],
+                ),
+                base(
+                    "Random Two Hand Sword",
+                    "Two Handed Sword",
+                    None,
+                    &["default"],
+                ),
+                base(
+                    "Small Cluster Jewel",
+                    "Jewel",
+                    Some("Cluster"),
+                    &["default", "expansion_jewel_small", "jewel", "not_for_sale"],
+                ),
+            ],
+            cluster_jewels: BTreeMap::from([(
+                "Small Cluster Jewel".to_string(),
+                ClusterJewel {
+                    size: "Small".to_string(),
+                    skills: vec![ClusterSkill {
+                        name: "Life".to_string(),
+                        tag: "affliction_maximum_life".to_string(),
+                        enchant: vec![
+                            "Added Small Passive Skills grant: 4% increased maximum Life"
+                                .to_string(),
+                        ],
+                    }],
+                },
+            )]),
+            ..PobData::default()
+        }
+    }
+
+    #[test]
+    fn base_tree_groups_classes_and_subtypes() {
+        let (root, paths) = build_base_tree(&data());
+        assert_eq!(
+            path_labels(&root, &paths["Lapis Amulet"]),
+            "Jewelry / Amulet"
+        );
+        assert_eq!(
+            path_labels(&root, &paths["Titanium Spirit Shield"]),
+            "Offhand / Shield / Shield (INT)"
+        );
+        assert_eq!(
+            path_labels(&root, &paths["Iron Gauntlets"]),
+            "Gloves / Gloves (STR)"
+        );
+        assert_eq!(
+            path_labels(&root, &paths["Zealot Gloves"]),
+            "Gloves / Gloves (STR/DEX)"
+        );
+        assert_eq!(
+            path_labels(&root, &paths["Sharktooth Arrow Quiver"]),
+            "Offhand / Quiver"
+        );
+        assert_eq!(paths["Sharktooth Arrow Quiver"], paths["Rugged Quiver"]);
+        assert_eq!(
+            path_labels(&root, &paths["Bone Spirit Shield"]),
+            "Offhand / Shield / Shield (MINION)"
+        );
+        assert_eq!(
+            path_labels(&root, &paths["Twig Spirit Shield"]),
+            "Offhand / Shield / Shield (INT)"
+        );
+        assert_eq!(
+            path_labels(&root, &paths["Bastard Sword"]),
+            "Weapons / Two-Handed / Two Handed Sword"
+        );
+        assert_eq!(
+            path_labels(&root, &paths["Fiend Dagger"]),
+            "Weapons / One-Handed / Dagger"
+        );
+        assert_eq!(
+            path_labels(&root, &paths["Boot Blade"]),
+            "Weapons / One-Handed / Rune Dagger"
+        );
+        assert_eq!(
+            path_labels(&root, &paths["Primitive Staff"]),
+            "Weapons / Two-Handed / Staff"
+        );
+        assert_eq!(
+            path_labels(&root, &paths["Iron Staff"]),
+            "Weapons / Two-Handed / Warstaff"
+        );
+        assert!(!paths.contains_key("Random Two Hand Sword"));
+        assert_eq!(
+            path_labels(&root, &paths["Small Cluster Jewel"]),
+            "Jewels / Cluster Jewel / Small Cluster Jewel"
+        );
+        let leaf = leaf_at(&root, &paths["Iron Gauntlets"]).unwrap();
+        assert_eq!(leaf.item_class, "Gloves");
+        assert!(leaf.tags.contains(&"str_armour".to_string()));
+        let shield = leaf_at(&root, &paths["Titanium Spirit Shield"]).unwrap();
+        assert_eq!(shield.label, "Shield (INT)");
+        assert!(shield.tags.contains(&"int_armour".to_string()));
+        let minion = leaf_at(&root, &paths["Bone Spirit Shield"]).unwrap();
+        assert!(minion
+            .tags
+            .contains(&"focus_can_roll_minion_modifiers".to_string()));
+        let dagger = leaf_at(&root, &paths["Fiend Dagger"]).unwrap();
+        assert!(dagger.tags.contains(&"attack_dagger".to_string()));
+        let rune_dagger = leaf_at(&root, &paths["Boot Blade"]).unwrap();
+        assert!(!rune_dagger.tags.contains(&"attack_dagger".to_string()));
+        let staff = leaf_at(&root, &paths["Primitive Staff"]).unwrap();
+        assert!(!staff.tags.contains(&"warstaff".to_string()));
+        let warstaff = leaf_at(&root, &paths["Iron Staff"]).unwrap();
+        assert!(warstaff.tags.contains(&"warstaff".to_string()));
+    }
+
+    #[test]
+    fn base_tree_search_resolves_class_leaf() {
+        let (root, _) = build_base_tree(&data());
+        let (path, leaf) =
+            find_leaf_by_class_tags(&root, "Shield", &["int_armour".to_string()]).unwrap();
+        assert_eq!(leaf.label, "Shield (INT)");
+        assert_eq!(path_labels(&root, &path), "Offhand / Shield / Shield (INT)");
+    }
+
+    #[test]
+    fn search_variants_handle_plural_class_names() {
+        assert!(search_variants("Warstaves").contains(&"warstaff".to_string()));
+        assert!(search_variants("Swords").contains(&"sword".to_string()));
+        assert!(search_variants("Axes").contains(&"axe".to_string()));
+        assert!(search_variants("Staves").contains(&"staff".to_string()));
+    }
+
+    #[test]
+    fn cluster_enchantment_choice_updates_base_tags() {
+        let mut state = BuilderState::new(Arc::new(data()));
+        let path = state.base_paths["Small Cluster Jewel"].clone();
+        state.set_base_path(path);
+        assert!(state
+            .plan
+            .base
+            .tags
+            .contains(&"affliction_maximum_life".to_string()));
+        assert!(state
+            .plan
+            .base
+            .tags
+            .contains(&"expansion_jewel_small".to_string()));
+
+        let leaf = state.base_leaf.clone().unwrap();
+        let choices = state.cosmetic_bases(&leaf);
+        let plain = choices
+            .iter()
+            .find(|choice| choice.tag.is_none())
+            .cloned()
+            .unwrap();
+        state.set_cosmetic_base(plain);
+        assert!(!state
+            .plan
+            .base
+            .tags
+            .contains(&"affliction_maximum_life".to_string()));
+        assert!(state
+            .plan
+            .base
+            .tags
+            .contains(&"expansion_jewel_small".to_string()));
+
+        let enchant = choices
+            .into_iter()
+            .find(|choice| choice.tag.as_deref() == Some("affliction_maximum_life"))
+            .unwrap();
+        state.set_cosmetic_base(enchant);
+        assert!(state
+            .plan
+            .base
+            .tags
+            .contains(&"affliction_maximum_life".to_string()));
+    }
+
+    #[test]
+    fn base_item_list_collapses_after_selection() {
+        let mut state = BuilderState::new(Arc::new(data()));
+        assert!(!state.base_items_open);
+        state.base_items_open = true;
+        let path = state.base_paths["Iron Gauntlets"].clone();
+        state.set_base_path(path);
+        assert!(!state.base_items_open);
+
+        state.base_items_open = true;
+        let leaf = state.base_leaf.clone().unwrap();
+        let choice = state.cosmetic_bases(&leaf).into_iter().next().unwrap();
+        state.set_cosmetic_base(choice);
+        assert!(!state.base_items_open);
+    }
+
+    #[test]
+    fn selecting_a_leaf_writes_class_tags() {
+        let mut state = BuilderState::new(Arc::new(data()));
+        assert!(state.plan.base.base_names.is_empty());
+        assert!(!state.plan.base.tags.is_empty());
+        let path = state.base_paths["Iron Gauntlets"].clone();
+        state.set_base_path(path);
+        assert_eq!(state.plan.base.item_class.as_deref(), Some("Gloves"));
+        assert!(state.plan.base.tags.contains(&"str_armour".to_string()));
+        assert!(state.plan.base.base_names.is_empty());
+    }
 }

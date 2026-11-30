@@ -1377,6 +1377,8 @@ mod tests {
                 group: "Life".to_string(),
                 weight_keys: vec!["ring".to_string(), "default".to_string()],
                 weight_values: vec![1000, 0],
+                weight_multiplier_keys: vec![],
+                weight_multiplier_values: vec![],
                 tags: vec![],
                 trade_hashes: vec![],
                 item_types: vec![],
@@ -1391,6 +1393,8 @@ mod tests {
                 group: "ColdRes".to_string(),
                 weight_keys: vec!["ring".to_string(), "default".to_string()],
                 weight_values: vec![1000, 0],
+                weight_multiplier_keys: vec![],
+                weight_multiplier_values: vec![],
                 tags: vec![],
                 trade_hashes: vec![],
                 item_types: vec![],
@@ -1402,6 +1406,7 @@ mod tests {
             bases: vec![base],
             trade_stats: vec![],
             essences: vec![],
+            cluster_jewels: Default::default(),
         }
     }
 

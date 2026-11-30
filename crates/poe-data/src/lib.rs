@@ -9,5 +9,6 @@ pub use import::{
     parse_trade_stats, save_cache, ImportError, CACHE_SCHEMA,
 };
 pub use model::{
-    BaseItem, DataVersion, Essence, Mod, ModDomain, ModType, PobData, TradeHash, TradeStat,
+    BaseItem, ClusterJewel, ClusterSkill, DataVersion, Essence, Mod, ModDomain, ModType, PobData,
+    TradeHash, TradeStat,
 };

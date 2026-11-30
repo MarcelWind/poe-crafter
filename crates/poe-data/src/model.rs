@@ -102,6 +102,10 @@ pub struct Mod {
     pub group: String,
     pub weight_keys: Vec<String>,
     pub weight_values: Vec<i32>,
+    #[serde(default)]
+    pub weight_multiplier_keys: Vec<String>,
+    #[serde(default)]
+    pub weight_multiplier_values: Vec<i32>,
     pub tags: Vec<String>,
     pub trade_hashes: Vec<TradeHash>,
     /// Item classes this mod applies to, when the data provides `types` instead of weights.
@@ -181,12 +185,29 @@ pub struct Essence {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClusterSkill {
+    pub name: String,
+    pub tag: String,
+    #[serde(default)]
+    pub enchant: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClusterJewel {
+    pub size: String,
+    #[serde(default)]
+    pub skills: Vec<ClusterSkill>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PobData {
     pub version: DataVersion,
     pub mods: Vec<Mod>,
     pub bases: Vec<BaseItem>,
     pub trade_stats: Vec<TradeStat>,
     pub essences: Vec<Essence>,
+    #[serde(default)]
+    pub cluster_jewels: BTreeMap<String, ClusterJewel>,
 }
 
 impl PobData {

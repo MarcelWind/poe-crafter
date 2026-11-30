@@ -102,8 +102,11 @@ impl Pool {
         };
 
         let mut candidate_mods: Vec<(ModType, &Mod, f64)> = Vec::new();
+        let jewel_domain = jewel_domain(&base_tags);
         for entry in &data.mods {
-            if entry.domain != ModDomain::Explicit || !entry.mod_type.is_affix() {
+            if !entry.mod_type.is_affix()
+                || (entry.domain != ModDomain::Explicit && Some(entry.domain) != jewel_domain)
+            {
                 continue;
             }
             if entry.level > max_mod_level as i64 || entry.stat_texts.is_empty() {
@@ -599,9 +602,23 @@ fn parse_stat_line(text: &str) -> StatLine {
     }
 }
 
+fn jewel_domain(tags: &[String]) -> Option<ModDomain> {
+    if tags.iter().any(|tag| tag.starts_with("expansion_jewel_")) {
+        Some(ModDomain::JewelCluster)
+    } else if tags.iter().any(|tag| tag == "abyss_jewel") {
+        Some(ModDomain::JewelAbyss)
+    } else if tags.iter().any(|tag| tag == "charm") {
+        Some(ModDomain::JewelCharm)
+    } else if tags.iter().any(|tag| tag == "jewel") {
+        Some(ModDomain::Jewel)
+    } else {
+        None
+    }
+}
+
 fn weight_for(entry: &Mod, base_tags: &[String]) -> f64 {
-    if !entry.item_types.is_empty() {
-        return if entry
+    let base = if !entry.item_types.is_empty() {
+        if entry
             .item_types
             .iter()
             .any(|item_type| base_tags.iter().any(|tag| tag == item_type))
@@ -609,14 +626,31 @@ fn weight_for(entry: &Mod, base_tags: &[String]) -> f64 {
             1000.0
         } else {
             0.0
-        };
-    }
-    for (key, value) in entry.weight_keys.iter().zip(&entry.weight_values) {
-        if key == "default" || base_tags.iter().any(|tag| tag == key) {
-            return (*value).max(0) as f64;
         }
+    } else {
+        entry
+            .weight_keys
+            .iter()
+            .zip(&entry.weight_values)
+            .find(|(key, _)| {
+                key.as_str() == "default" || base_tags.iter().any(|tag| tag == key.as_str())
+            })
+            .map(|(_, value)| (*value).max(0) as f64)
+            .unwrap_or(0.0)
+    };
+    if base <= 0.0 {
+        return 0.0;
     }
-    0.0
+    let multiplier = entry
+        .weight_multiplier_keys
+        .iter()
+        .zip(&entry.weight_multiplier_values)
+        .find(|(key, _)| {
+            key.as_str() == "default" || base_tags.iter().any(|tag| tag == key.as_str())
+        })
+        .map(|(_, value)| (*value).max(0) as f64 / 100.0)
+        .unwrap_or(1.0);
+    base * multiplier
 }
 
 fn resolve_base(data: &PobData, spec: &BaseSpec) -> Result<(String, Vec<String>), PoolError> {
@@ -780,6 +814,8 @@ mod tests {
             group: group.to_string(),
             weight_keys: vec!["ring".to_string(), "default".to_string()],
             weight_values: vec![weight, 0],
+            weight_multiplier_keys: vec![],
+            weight_multiplier_values: vec![],
             tags: vec![],
             trade_hashes: vec![],
             item_types: vec![],
@@ -830,6 +866,7 @@ mod tests {
             bases: vec![base()],
             trade_stats: vec![],
             essences: vec![],
+            cluster_jewels: Default::default(),
         }
     }
 
@@ -882,6 +919,8 @@ mod tests {
             group: "ShaperLife".to_string(),
             weight_keys: vec!["ring_shaper".to_string(), "default".to_string()],
             weight_values: vec![1000, 0],
+            weight_multiplier_keys: vec![],
+            weight_multiplier_values: vec![],
             tags: vec![],
             trade_hashes: vec![],
             item_types: vec![],
@@ -1026,5 +1065,58 @@ mod tests {
         );
         assert_eq!(state.open_prefixes(), 0);
         assert_eq!(state.open_suffixes(), 1);
+    }
+
+    #[test]
+    fn jewel_domains_gate_expected_mod_domains() {
+        assert_eq!(
+            jewel_domain(&["expansion_jewel_small".to_string(), "jewel".to_string()]),
+            Some(ModDomain::JewelCluster)
+        );
+        assert_eq!(
+            jewel_domain(&["abyss_jewel".to_string()]),
+            Some(ModDomain::JewelAbyss)
+        );
+        assert_eq!(jewel_domain(&["jewel".to_string()]), Some(ModDomain::Jewel));
+        assert_eq!(jewel_domain(&["ring".to_string()]), None);
+    }
+
+    #[test]
+    fn weight_multipliers_distinguish_rune_daggers_and_warstaves() {
+        let caster = Mod {
+            id: "Caster".to_string(),
+            domain: ModDomain::Explicit,
+            mod_type: ModType::Prefix,
+            affix: "Test".to_string(),
+            stat_texts: vec!["Test".to_string()],
+            level: 1,
+            group: "Test".to_string(),
+            weight_keys: vec!["default".to_string()],
+            weight_values: vec![100],
+            weight_multiplier_keys: vec![
+                "attack_dagger".to_string(),
+                "dagger".to_string(),
+                "warstaff".to_string(),
+                "staff".to_string(),
+                "default".to_string(),
+            ],
+            weight_multiplier_values: vec![0, 100, 0, 100, 100],
+            tags: vec![],
+            trade_hashes: vec![],
+            item_types: vec![],
+        };
+        assert_eq!(
+            weight_for(
+                &caster,
+                &["attack_dagger".to_string(), "dagger".to_string()]
+            ),
+            0.0
+        );
+        assert_eq!(weight_for(&caster, &["dagger".to_string()]), 100.0);
+        assert_eq!(
+            weight_for(&caster, &["warstaff".to_string(), "staff".to_string()]),
+            0.0
+        );
+        assert_eq!(weight_for(&caster, &["staff".to_string()]), 100.0);
     }
 }

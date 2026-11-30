@@ -10,12 +10,13 @@ use thiserror::Error;
 
 use crate::lua::{self, LuaError, LuaTable, LuaValue};
 use crate::model::{
-    BaseItem, DataVersion, Essence, Mod, ModDomain, ModType, PobData, TradeHash, TradeStat,
+    BaseItem, ClusterJewel, ClusterSkill, DataVersion, Essence, Mod, ModDomain, ModType, PobData,
+    TradeHash, TradeStat,
 };
 
 /// Bump this whenever the serialized data model changes. Old caches are
 /// rejected and rebuilt from the pinned local files.
-pub const CACHE_SCHEMA: u32 = 2;
+pub const CACHE_SCHEMA: u32 = 4;
 pub(crate) const CACHE_MAGIC: &[u8; 8] = b"POECACHE";
 
 const MOD_FILES: &[(&str, ModDomain)] = &[
@@ -102,6 +103,12 @@ fn parse_mod(id: String, domain: ModDomain, entry: &LuaTable) -> Mod {
         .into_iter()
         .map(|value| value as i32)
         .collect::<Vec<i32>>();
+    let weight_multiplier_keys = entry.string_list("weightMultiplierKey");
+    let weight_multiplier_values = entry
+        .number_list("weightMultiplierVal")
+        .into_iter()
+        .map(|value| value as i32)
+        .collect::<Vec<i32>>();
 
     let tags = entry.string_list("modTags");
     let item_types = entry
@@ -147,6 +154,8 @@ fn parse_mod(id: String, domain: ModDomain, entry: &LuaTable) -> Mod {
         group: entry.get_str("group").unwrap_or_default().to_owned(),
         weight_keys,
         weight_values,
+        weight_multiplier_keys,
+        weight_multiplier_values,
         tags,
         trade_hashes,
         item_types,
@@ -302,6 +311,38 @@ fn resolve_bases_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
+pub fn parse_cluster_jewels(source: &str) -> Result<BTreeMap<String, ClusterJewel>, ImportError> {
+    let table = lua::parse_return_table(source)?;
+    let Some(jewels) = table.get_table("jewels") else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+    for (name, value) in &jewels.fields {
+        let LuaValue::Table(entry) = value else {
+            continue;
+        };
+        let size = entry.get_str("size").unwrap_or_default().to_string();
+        let mut skills = Vec::new();
+        if let Some(skill_table) = entry.get_table("skills") {
+            for (tag, value) in &skill_table.fields {
+                let LuaValue::Table(skill) = value else {
+                    continue;
+                };
+                skills.push(ClusterSkill {
+                    name: skill.get_str("name").unwrap_or_default().to_string(),
+                    tag: tag.clone(),
+                    enchant: skill
+                        .get_table("enchant")
+                        .map(|enchant| enchant.array_strings().map(str::to_owned).collect())
+                        .unwrap_or_default(),
+                });
+            }
+        }
+        out.insert(name.clone(), ClusterJewel { size, skills });
+    }
+    Ok(out)
+}
+
 pub fn from_pob_dir(root: &Path) -> Result<PobData, ImportError> {
     let mut mods = Vec::new();
     let mut imported_files = 0usize;
@@ -370,6 +411,19 @@ pub fn from_pob_dir(root: &Path) -> Result<PobData, ImportError> {
         None => Vec::new(),
     };
 
+    let cluster_jewels = match resolve_file(root, "ClusterJewels.lua") {
+        Some(path) => {
+            imported_files += 1;
+            parse_cluster_jewels(&fs::read_to_string(&path)?).map_err(|error| {
+                ImportError::DataFile {
+                    path: path.display().to_string(),
+                    source: Box::new(error),
+                }
+            })?
+        }
+        None => BTreeMap::new(),
+    };
+
     mods.sort_by(|left, right| left.id.cmp(&right.id));
     bases.sort_by(|left, right| left.name.cmp(&right.name));
 
@@ -388,6 +442,7 @@ pub fn from_pob_dir(root: &Path) -> Result<PobData, ImportError> {
         bases,
         trade_stats,
         essences,
+        cluster_jewels,
     })
 }
 
@@ -510,6 +565,33 @@ mod tests {
             Some("ring_shaper")
         );
         assert_eq!(bases[0].level_req, Some(8));
+    }
+
+    #[test]
+    fn parses_cluster_jewel_skills() {
+        let source = r#"return {
+            jewels = {
+                ["Small Cluster Jewel"] = {
+                    size = "Small",
+                    skills = {
+                        ["affliction_maximum_life"] = {
+                            name = "Life",
+                            enchant = { "Added Small Passive Skills grant: 4% increased maximum Life" },
+                        },
+                    },
+                },
+            },
+        }"#;
+        let jewels = parse_cluster_jewels(source).unwrap();
+        let small = &jewels["Small Cluster Jewel"];
+        assert_eq!(small.size, "Small");
+        assert_eq!(small.skills.len(), 1);
+        assert_eq!(small.skills[0].tag, "affliction_maximum_life");
+        assert_eq!(small.skills[0].name, "Life");
+        assert_eq!(
+            small.skills[0].enchant,
+            vec!["Added Small Passive Skills grant: 4% increased maximum Life".to_string()]
+        );
     }
 
     #[test]
