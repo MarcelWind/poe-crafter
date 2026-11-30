@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -15,8 +16,9 @@ use poe_craft::{
 };
 use poe_data::{load_cache, PobData};
 use poe_input::{
-    global_cursor_position, AppConfig, Calibration, CapturedImage, GridConfig, ImageGuard,
-    ItemConfig, ItemSource, NormPoint, NormRect, Shortcut, TabConfig, Win32Game, Win32GameIo,
+    currency_tab_slots, currency_tab_supported_defaults, global_cursor_position, resolve_relative,
+    AppConfig, Calibration, CapturedImage, CurrencyLayout, GridConfig, ImageGuard, ItemConfig,
+    ItemSource, NormPoint, NormRect, Shortcut, TabConfig, TabLayout, Win32Game, Win32GameIo,
     TARGET_PANEL,
 };
 use poe_item::{parse_item, Resolver};
@@ -94,6 +96,13 @@ enum VisionTarget {
     TabUnselected,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LayoutDrag {
+    start: egui::Pos2,
+    rect: NormRect,
+    resize: bool,
+}
+
 struct VisionState {
     image: Option<CapturedImage>,
     texture: Option<egui::TextureHandle>,
@@ -106,6 +115,19 @@ struct VisionState {
     columns: u32,
     rows: u32,
     message: String,
+    currency_positions: BTreeMap<String, NormPoint>,
+    selected_currency: Option<String>,
+    currency_tab: Option<u32>,
+    currency_pattern_text: String,
+    currency_drag: Option<String>,
+    // Retained for the hidden legacy overlay editor.
+    edit_layout: bool,
+    layout_rect: Option<NormRect>,
+    layout_slots: BTreeMap<String, NormPoint>,
+    layout_reference: Option<PathBuf>,
+    layout_reference_text: String,
+    layout_texture: Option<egui::TextureHandle>,
+    layout_drag: Option<LayoutDrag>,
 }
 
 impl Default for VisionState {
@@ -122,6 +144,18 @@ impl Default for VisionState {
             columns: 12,
             rows: 12,
             message: String::new(),
+            currency_positions: currency_tab_supported_defaults(),
+            selected_currency: Some("alt".to_string()),
+            currency_tab: None,
+            currency_pattern_text: String::new(),
+            currency_drag: None,
+            edit_layout: false,
+            layout_rect: None,
+            layout_slots: BTreeMap::new(),
+            layout_reference: None,
+            layout_reference_text: String::new(),
+            layout_texture: None,
+            layout_drag: None,
         }
     }
 }
@@ -317,6 +351,7 @@ impl PoEApp {
         match Calibration::load(&path) {
             Ok(calibration) => {
                 self.calibration = Some(calibration);
+                self.sync_currency_layout();
                 self.status = format!("Loaded {}", path.display());
             }
             Err(error) => {
@@ -738,7 +773,8 @@ impl PoEApp {
                                 "calibration-templates/tab{tab_index}-selected.png"
                             ))
                         });
-                    let unselected = existing.and_then(|tab| tab.unselected);
+                    let unselected = existing.as_ref().and_then(|tab| tab.unselected.clone());
+                    let layout = existing.and_then(|tab| tab.layout);
                     calibration
                         .upsert_tab(TabConfig {
                             index: tab_index,
@@ -751,6 +787,7 @@ impl PoEApp {
                                 columns,
                                 rows,
                             },
+                            layout,
                         })
                         .map_err(|error| error.to_string())?;
                     Ok(format!(
@@ -813,11 +850,360 @@ impl PoEApp {
         }
     }
 
-    fn vision_editor(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Vision guard and stash tabs");
+    fn currency_layout_editor(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Currency tab layout");
         ui.label(
-            "Capture brings Path of Exile to the foreground for a clean screenshot. \
-             Open the stash on the tab you want, capture the client, then drag rectangles. \
+            "Default method: capture a stash screenshot or load the comparison pattern, then \
+             click a currency and drag its square to its slot. The manual targets above remain \
+             the fallback.",
+        );
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.busy && !self.update_busy,
+                    egui::Button::new("Capture stash screenshot"),
+                )
+                .clicked()
+            {
+                self.start_screenshot();
+            }
+            if ui.button("Load saved image").clicked() {
+                let path = self
+                    .calibration
+                    .as_ref()
+                    .and_then(|calibration| calibration.currency_layout.as_ref())
+                    .and_then(|layout| layout.image.as_ref().or(layout.pattern.as_ref()))
+                    .cloned();
+                if let Some(path) = path {
+                    self.load_currency_image(&path);
+                } else {
+                    self.vision.message = "No saved screenshot or pattern image found.".to_string();
+                }
+            }
+            if ui.button("Use game defaults").clicked() {
+                self.vision.currency_positions = currency_tab_supported_defaults();
+                self.vision.message = "Loaded default currency positions.".to_string();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Pattern image");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.vision.currency_pattern_text)
+                    .desired_width(300.0),
+            );
+            if ui.button("Load pattern").clicked() {
+                let text = self.vision.currency_pattern_text.trim().to_string();
+                if text.is_empty() {
+                    self.vision.message = "Set a pattern image path first.".to_string();
+                } else {
+                    self.load_currency_image(&PathBuf::from(text));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let mut switch_tab = self.vision.currency_tab.is_some();
+            if ui
+                .checkbox(&mut switch_tab, "Switch to a tab before clicking")
+                .changed()
+            {
+                self.vision.currency_tab = switch_tab.then_some(0);
+            }
+            if let Some(tab) = &mut self.vision.currency_tab {
+                ui.label("Tab index");
+                ui.add(egui::DragValue::new(tab).range(0..=255));
+            }
+        });
+
+        let texture = self.vision.texture.clone();
+        let aspect = self
+            .vision
+            .image
+            .as_ref()
+            .map(|image| image.width as f32 / image.height.max(1) as f32)
+            .unwrap_or(1.8);
+        let mut width = ui.available_width().clamp(240.0, 900.0);
+        let mut height = width / aspect.max(0.1);
+        if height > 520.0 {
+            height = 520.0;
+            width = height * aspect.max(0.1);
+        }
+        let (response, painter) =
+            ui.allocate_painter(egui::vec2(width, height), egui::Sense::click_and_drag());
+        let frame = response.rect;
+        if let Some(texture) = &texture {
+            painter.image(
+                texture.id(),
+                frame,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        } else {
+            painter.rect_filled(
+                frame,
+                egui::CornerRadius::ZERO,
+                egui::Color32::from_gray(24),
+            );
+            painter.text(
+                frame.center(),
+                egui::Align2::CENTER_CENTER,
+                "Capture a stash screenshot or load the pattern image",
+                egui::FontId::proportional(14.0),
+                egui::Color32::GRAY,
+            );
+        }
+        for key in Calibration::currency_targets() {
+            if let Some(point) = self.vision.currency_positions.get(*key) {
+                let center = egui::pos2(
+                    frame.left() + point.x * frame.width(),
+                    frame.top() + point.y * frame.height(),
+                );
+                let selected = self.vision.selected_currency.as_deref() == Some(*key);
+                let size = if selected { 16.0 } else { 12.0 };
+                let square = egui::Rect::from_center_size(center, egui::vec2(size, size));
+                painter.rect_filled(
+                    square,
+                    egui::CornerRadius::ZERO,
+                    if selected {
+                        egui::Color32::YELLOW
+                    } else {
+                        egui::Color32::LIGHT_GREEN
+                    },
+                );
+                painter.text(
+                    center + egui::vec2(8.0, -8.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    *key,
+                    egui::FontId::monospace(9.0),
+                    egui::Color32::WHITE,
+                );
+            }
+        }
+        if response.drag_started() {
+            if let Some(pointer) = response.interact_pointer_pos() {
+                if let Some(key) = hit_currency(frame, &self.vision.currency_positions, pointer) {
+                    self.vision.selected_currency = Some(key.clone());
+                    self.vision.currency_drag = Some(key);
+                } else {
+                    self.vision.currency_drag = None;
+                }
+            }
+        }
+        if response.dragged() {
+            if let (Some(key), Some(pointer)) = (
+                self.vision.currency_drag.clone(),
+                response.interact_pointer_pos(),
+            ) {
+                let point = NormPoint::new(
+                    (pointer.x - frame.left()) / frame.width().max(1.0),
+                    (pointer.y - frame.top()) / frame.height().max(1.0),
+                );
+                if point.is_valid() {
+                    self.vision.currency_positions.insert(key, point);
+                }
+            }
+        }
+        if response.drag_stopped() {
+            self.vision.currency_drag = None;
+        }
+        if response.clicked() {
+            if let Some(pointer) = response.interact_pointer_pos() {
+                if let Some(key) = hit_currency(frame, &self.vision.currency_positions, pointer) {
+                    self.vision.selected_currency = Some(key);
+                }
+            }
+        }
+
+        egui::Grid::new("currency-layout-positions")
+            .num_columns(3)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("Currency");
+                ui.label("X");
+                ui.label("Y");
+                ui.end_row();
+                for key in Calibration::currency_targets() {
+                    let key = *key;
+                    let selected = self.vision.selected_currency.as_deref() == Some(key);
+                    if ui
+                        .selectable_label(selected, default_item_name(key))
+                        .clicked()
+                    {
+                        self.vision.selected_currency = Some(key.to_string());
+                    }
+                    let mut point = self
+                        .vision
+                        .currency_positions
+                        .get(key)
+                        .copied()
+                        .unwrap_or(NormPoint::new(0.5, 0.5));
+                    let mut changed = false;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut point.x)
+                                .speed(0.001)
+                                .range(0.0..=1.0)
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut point.y)
+                                .speed(0.001)
+                                .range(0.0..=1.0)
+                                .fixed_decimals(2),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if changed {
+                        self.vision
+                            .currency_positions
+                            .insert(key.to_string(), point);
+                    }
+                    ui.end_row();
+                }
+            });
+        if !self.vision.message.is_empty() {
+            ui.label(&self.vision.message);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Save currency layout").clicked() {
+                self.save_currency_layout();
+            }
+            if ui.button("Remove saved layout").clicked() {
+                self.remove_currency_layout();
+            }
+        });
+    }
+
+    fn remove_currency_layout(&mut self) {
+        let base = self.calibration_path();
+        let outcome = if let Some(calibration) = self.calibration.as_mut() {
+            calibration.currency_layout = None;
+            calibration
+                .save(&base)
+                .map(|()| {
+                    "Removed the currency layout; manual points are used as the fallback."
+                        .to_string()
+                })
+                .map_err(|error| format!("Cannot save calibration: {error}"))
+        } else {
+            Err("Load a calibration first.".to_string())
+        };
+        match outcome {
+            Ok(message) => {
+                self.vision.message = message.clone();
+                self.status = message;
+            }
+            Err(message) => {
+                self.vision.message = message.clone();
+                self.status = message;
+            }
+        }
+    }
+
+    fn load_currency_image(&mut self, path: &Path) {
+        let resolved = resolve_relative(&self.calibration_path(), path);
+        match CapturedImage::load_png(&resolved) {
+            Ok(image) => {
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [image.width as usize, image.height as usize],
+                    &image.to_rgba(),
+                );
+                self.vision.texture = Some(self.ctx.load_texture(
+                    "currency-layout-image",
+                    color,
+                    egui::TextureOptions::LINEAR,
+                ));
+                self.vision.image = Some(image);
+                self.vision.message = format!("Loaded {}.", resolved.display());
+            }
+            Err(error) => {
+                self.vision.message = format!("Cannot load image: {error}");
+            }
+        }
+    }
+
+    fn sync_currency_layout(&mut self) {
+        let Some(calibration) = &self.calibration else {
+            return;
+        };
+        let Some(layout) = &calibration.currency_layout else {
+            return;
+        };
+        let mut positions = currency_tab_supported_defaults();
+        positions.extend(layout.positions.clone());
+        self.vision.currency_positions = positions;
+        self.vision.currency_tab = layout.tab;
+        self.vision.currency_pattern_text = layout
+            .pattern
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        if let Some(path) = layout.image.as_ref().or(layout.pattern.as_ref()).cloned() {
+            self.load_currency_image(&path);
+        }
+    }
+
+    fn save_currency_layout(&mut self) {
+        let base = self.calibration_path();
+        let mut layout = self
+            .calibration
+            .as_ref()
+            .and_then(|calibration| calibration.currency_layout.clone())
+            .unwrap_or(CurrencyLayout {
+                image: None,
+                pattern: None,
+                tab: None,
+                positions: BTreeMap::new(),
+            });
+        layout.positions = self.vision.currency_positions.clone();
+        layout.tab = self.vision.currency_tab;
+        let pattern = self.vision.currency_pattern_text.trim();
+        layout.pattern = (!pattern.is_empty()).then(|| PathBuf::from(pattern));
+        if let Some(image) = &self.vision.image {
+            match save_currency_image(image, &base, "currency-layout.png") {
+                Ok(path) => layout.image = Some(path),
+                Err(error) => {
+                    self.vision.message = error;
+                    return;
+                }
+            }
+        }
+        let outcome = if let Some(calibration) = self.calibration.as_mut() {
+            if let Some(image) = &self.vision.image {
+                calibration.set_capture_size(image.width as i32, image.height as i32);
+            }
+            calibration.currency_layout = Some(layout);
+            calibration
+                .save(&base)
+                .map(|()| format!("Saved currency layout to {}.", base.display()))
+                .map_err(|error| format!("Cannot save currency layout: {error}"))
+        } else {
+            Err("Load a calibration first.".to_string())
+        };
+        match outcome {
+            Ok(message) => {
+                self.vision.message = message.clone();
+                self.status = message;
+            }
+            Err(message) => {
+                self.vision.message = message.clone();
+                self.status = message;
+            }
+        }
+    }
+
+    fn vision_editor(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Guard and tab switching");
+        ui.label(
+            "Use a screenshot from the Currency tab layout section. Open the stash on the tab \
+             you want, then drag rectangles here to configure the guard, strips, and tab \
+             templates. \
              For a tab: draw its content grid and apply 'Tab content grid'; then draw the \
              tab header and apply 'Tab selected template'. Switch to a different tab, capture \
              again, and apply the same header rectangle as 'Tab unselected template'. Tab \
@@ -872,33 +1258,131 @@ impl PoEApp {
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 egui::Color32::WHITE,
             );
-            if response.drag_started() {
-                self.vision.drag_start = response.interact_pointer_pos();
-            }
-            if response.dragged() {
-                if let (Some(start), Some(current)) =
-                    (self.vision.drag_start, response.interact_pointer_pos())
-                {
-                    self.vision.selection = drag_rect(frame, start, current);
+            if self.vision.edit_layout {
+                if let Some(layout_rect) = self.vision.layout_rect {
+                    let overlay = rect_to_screen(frame, layout_rect);
+                    let layout_texture = self.vision.layout_texture.clone();
+                    let layout_slots = self.vision.layout_slots.clone();
+                    if let Some(texture) = &layout_texture {
+                        painter.image(
+                            texture.id(),
+                            overlay,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 150),
+                        );
+                    } else {
+                        painter.rect_filled(
+                            overlay,
+                            egui::CornerRadius::ZERO,
+                            egui::Color32::from_black_alpha(50),
+                        );
+                    }
+                    let stroke = egui::Stroke::new(2.0, egui::Color32::LIGHT_BLUE);
+                    painter.line_segment([overlay.left_top(), overlay.right_top()], stroke);
+                    painter.line_segment([overlay.right_top(), overlay.right_bottom()], stroke);
+                    painter.line_segment([overlay.right_bottom(), overlay.left_bottom()], stroke);
+                    painter.line_segment([overlay.left_bottom(), overlay.left_top()], stroke);
+                    for (key, slot) in &layout_slots {
+                        let point = egui::pos2(
+                            overlay.left() + slot.x * overlay.width(),
+                            overlay.top() + slot.y * overlay.height(),
+                        );
+                        let supported = matches!(
+                            key.as_str(),
+                            "transmute" | "alt" | "aug" | "regal" | "alch" | "scour" | "chaos"
+                        );
+                        painter.circle_filled(
+                            point,
+                            if supported { 4.0 } else { 2.5 },
+                            if supported {
+                                egui::Color32::YELLOW
+                            } else {
+                                egui::Color32::LIGHT_GREEN
+                            },
+                        );
+                        if supported {
+                            painter.text(
+                                point + egui::vec2(5.0, -3.0),
+                                egui::Align2::LEFT_BOTTOM,
+                                key,
+                                egui::FontId::monospace(9.0),
+                                egui::Color32::WHITE,
+                            );
+                        }
+                    }
+                    let handle = egui::Rect::from_min_size(
+                        overlay.right_bottom() - egui::vec2(12.0, 12.0),
+                        egui::vec2(12.0, 12.0),
+                    );
+                    painter.rect_filled(
+                        handle,
+                        egui::CornerRadius::ZERO,
+                        egui::Color32::LIGHT_BLUE,
+                    );
+                    if response.drag_started() {
+                        if let Some(pointer) = response.interact_pointer_pos() {
+                            let resize = handle.expand(4.0).contains(pointer);
+                            if resize || overlay.contains(pointer) {
+                                self.vision.layout_drag = Some(LayoutDrag {
+                                    start: pointer,
+                                    rect: layout_rect,
+                                    resize,
+                                });
+                            } else {
+                                self.vision.layout_drag = None;
+                            }
+                        }
+                    }
+                    if response.dragged() {
+                        if let (Some(drag), Some(current)) =
+                            (self.vision.layout_drag, response.interact_pointer_pos())
+                        {
+                            let dx = (current.x - drag.start.x) / frame.width().max(1.0);
+                            let dy = (current.y - drag.start.y) / frame.height().max(1.0);
+                            let mut rect = drag.rect;
+                            if drag.resize {
+                                rect.w = (rect.w + dx).clamp(0.05, (1.0 - rect.x).max(0.05));
+                                rect.h = (rect.h + dy).clamp(0.05, (1.0 - rect.y).max(0.05));
+                            } else {
+                                rect.x = (rect.x + dx).clamp(0.0, (1.0 - rect.w).max(0.0));
+                                rect.y = (rect.y + dy).clamp(0.0, (1.0 - rect.h).max(0.0));
+                            }
+                            self.vision.layout_rect = Some(rect);
+                        }
+                    }
+                    if response.drag_stopped() {
+                        self.vision.layout_drag = None;
+                    }
                 }
-            }
-            if response.drag_stopped() {
-                self.vision.drag_start = None;
-            }
-            if let Some(selection) = self.vision.selection {
-                let min = egui::pos2(
-                    frame.left() + selection.x * frame.width(),
-                    frame.top() + selection.y * frame.height(),
-                );
-                let max = egui::pos2(
-                    min.x + selection.w * frame.width(),
-                    min.y + selection.h * frame.height(),
-                );
-                let stroke = egui::Stroke::new(2.0, egui::Color32::YELLOW);
-                painter.line_segment([min, egui::pos2(max.x, min.y)], stroke);
-                painter.line_segment([egui::pos2(max.x, min.y), max], stroke);
-                painter.line_segment([max, egui::pos2(min.x, max.y)], stroke);
-                painter.line_segment([egui::pos2(min.x, max.y), min], stroke);
+            } else {
+                if response.drag_started() {
+                    self.vision.drag_start = response.interact_pointer_pos();
+                }
+                if response.dragged() {
+                    if let (Some(start), Some(current)) =
+                        (self.vision.drag_start, response.interact_pointer_pos())
+                    {
+                        self.vision.selection = drag_rect(frame, start, current);
+                    }
+                }
+                if response.drag_stopped() {
+                    self.vision.drag_start = None;
+                }
+                if let Some(selection) = self.vision.selection {
+                    let min = egui::pos2(
+                        frame.left() + selection.x * frame.width(),
+                        frame.top() + selection.y * frame.height(),
+                    );
+                    let max = egui::pos2(
+                        min.x + selection.w * frame.width(),
+                        min.y + selection.h * frame.height(),
+                    );
+                    let stroke = egui::Stroke::new(2.0, egui::Color32::YELLOW);
+                    painter.line_segment([min, egui::pos2(max.x, min.y)], stroke);
+                    painter.line_segment([egui::pos2(max.x, min.y), max], stroke);
+                    painter.line_segment([max, egui::pos2(min.x, max.y)], stroke);
+                    painter.line_segment([egui::pos2(min.x, max.y), min], stroke);
+                }
             }
         }
 
@@ -953,8 +1437,356 @@ impl PoEApp {
         {
             self.apply_vision_selection();
         }
+        ui.separator();
+        self.strip_buttons_editor(ui);
     }
 
+    fn strip_buttons_editor(&mut self, ui: &mut egui::Ui) {
+        ui.label("Strip scroll buttons (optional)");
+        let path = self.calibration_path();
+        let Some(calibration) = self.calibration.as_mut() else {
+            return;
+        };
+        for orientation in ["horizontal", "vertical"] {
+            let Some(strip) = (match orientation {
+                "horizontal" => calibration.strips.horizontal.as_mut(),
+                _ => calibration.strips.vertical.as_mut(),
+            }) else {
+                continue;
+            };
+            ui.label(orientation);
+            let mut previous = strip
+                .previous_button
+                .unwrap_or_else(|| strip.region.center());
+            let mut next = strip.next_button.unwrap_or_else(|| strip.region.center());
+            let mut edited = false;
+            ui.horizontal(|ui| {
+                ui.label("prev");
+                edited |= ui
+                    .add(
+                        egui::DragValue::new(&mut previous.x)
+                            .speed(0.001)
+                            .range(0.0..=1.0)
+                            .fixed_decimals(2),
+                    )
+                    .changed();
+                edited |= ui
+                    .add(
+                        egui::DragValue::new(&mut previous.y)
+                            .speed(0.001)
+                            .range(0.0..=1.0)
+                            .fixed_decimals(2),
+                    )
+                    .changed();
+                ui.label("next");
+                edited |= ui
+                    .add(
+                        egui::DragValue::new(&mut next.x)
+                            .speed(0.001)
+                            .range(0.0..=1.0)
+                            .fixed_decimals(2),
+                    )
+                    .changed();
+                edited |= ui
+                    .add(
+                        egui::DragValue::new(&mut next.y)
+                            .speed(0.001)
+                            .range(0.0..=1.0)
+                            .fixed_decimals(2),
+                    )
+                    .changed();
+                if ui.button("Use region center").clicked() {
+                    previous = strip.region.center();
+                    next = previous;
+                    edited = true;
+                }
+                if ui.button("Clear").clicked() {
+                    strip.previous_button = None;
+                    strip.next_button = None;
+                }
+            });
+            if edited {
+                strip.previous_button = Some(previous);
+                strip.next_button = Some(next);
+            }
+        }
+        if ui.button("Save strip buttons").clicked() {
+            match calibration.save(&path) {
+                Ok(()) => {
+                    self.vision.message = format!("Saved strip buttons to {}.", path.display());
+                    self.status = self.vision.message.clone();
+                }
+                Err(error) => {
+                    self.vision.message = format!("Cannot save strip buttons: {error}");
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn layout_editor(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Irregular tab layout");
+        ui.label(
+            "Use the overlay for tabs whose slots are not a uniform grid, such as the currency \
+             tab. Place and resize the rectangle over the stash content in the screenshot; the \
+             colored dots are the item slots. Supported currency slots are yellow and labeled.",
+        );
+        ui.checkbox(
+            &mut self.vision.edit_layout,
+            "Edit layout overlay on the screenshot",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Tab index");
+            ui.add(egui::DragValue::new(&mut self.vision.tab_index).range(0..=255));
+            if ui.button("Use currency tab layout").clicked() {
+                self.load_currency_layout_preset();
+            }
+            if ui.button("Load saved layout").clicked() {
+                self.load_saved_layout();
+            }
+        });
+        if let Some(rect) = self.vision.layout_rect {
+            let mut edited = rect;
+            ui.horizontal(|ui| {
+                ui.label("x");
+                ui.add(
+                    egui::DragValue::new(&mut edited.x)
+                        .speed(0.001)
+                        .range(0.0..=1.0),
+                );
+                ui.label("y");
+                ui.add(
+                    egui::DragValue::new(&mut edited.y)
+                        .speed(0.001)
+                        .range(0.0..=1.0),
+                );
+                ui.label("w");
+                ui.add(
+                    egui::DragValue::new(&mut edited.w)
+                        .speed(0.001)
+                        .range(0.05..=1.0),
+                );
+                ui.label("h");
+                ui.add(
+                    egui::DragValue::new(&mut edited.h)
+                        .speed(0.001)
+                        .range(0.05..=1.0),
+                );
+            });
+            edited.w = edited.w.min((1.0 - edited.x).max(0.05));
+            edited.h = edited.h.min((1.0 - edited.y).max(0.05));
+            self.vision.layout_rect = Some(edited);
+        } else {
+            ui.label("No overlay placed. Click 'Use currency tab layout' to start.");
+        }
+        ui.horizontal(|ui| {
+            ui.label("Reference PNG (optional)");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.vision.layout_reference_text)
+                        .desired_width(300.0),
+                )
+                .changed()
+            {
+                let text = self.vision.layout_reference_text.trim().to_string();
+                self.vision.layout_reference = (!text.is_empty()).then(|| PathBuf::from(text));
+                self.vision.layout_texture = None;
+            }
+            if ui.button("Load reference").clicked() {
+                self.load_layout_reference();
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Save tab layout").clicked() {
+                self.save_tab_layout();
+            }
+            if ui.button("Remove saved layout").clicked() {
+                self.remove_tab_layout();
+            }
+        });
+        ui.label(format!("Layout slots: {}", self.vision.layout_slots.len()));
+    }
+
+    #[allow(dead_code)]
+    fn load_currency_layout_preset(&mut self) {
+        let tab_index = self.vision.tab_index;
+        let existing = self
+            .calibration
+            .as_ref()
+            .and_then(|calibration| calibration.tab(tab_index).cloned());
+        let rect = existing
+            .as_ref()
+            .and_then(|tab| tab.layout.as_ref().map(|layout| layout.rect))
+            .or_else(|| existing.as_ref().map(|tab| tab.content.region))
+            .unwrap_or_else(|| NormRect::new(0.05, 0.17, 0.73, 0.6));
+        let slots = existing
+            .as_ref()
+            .and_then(|tab| tab.layout.as_ref().map(|layout| layout.slots.clone()))
+            .filter(|slots| !slots.is_empty())
+            .unwrap_or_else(currency_tab_slots);
+        let reference = existing.as_ref().and_then(|tab| {
+            tab.layout
+                .as_ref()
+                .and_then(|layout| layout.reference.clone())
+        });
+        self.vision.layout_rect = Some(rect);
+        self.vision.layout_slots = slots;
+        self.vision.layout_reference = reference;
+        self.vision.layout_reference_text = self
+            .vision
+            .layout_reference
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        self.vision.layout_texture = None;
+        self.vision.edit_layout = true;
+        if self.vision.layout_reference.is_some() {
+            self.load_layout_reference();
+        }
+        self.vision.message =
+            "Placed the currency-tab overlay. Drag or resize it to match the stash content."
+                .to_string();
+    }
+
+    #[allow(dead_code)]
+    fn load_saved_layout(&mut self) {
+        let tab_index = self.vision.tab_index;
+        let layout = self
+            .calibration
+            .as_ref()
+            .and_then(|calibration| calibration.tab(tab_index))
+            .and_then(|tab| tab.layout.clone());
+        let Some(layout) = layout else {
+            self.vision.message = format!("Tab {tab_index} has no saved layout.");
+            return;
+        };
+        self.vision.layout_rect = Some(layout.rect);
+        self.vision.layout_slots = layout.slots;
+        self.vision.layout_reference = layout.reference;
+        self.vision.layout_reference_text = self
+            .vision
+            .layout_reference
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_default();
+        self.vision.layout_texture = None;
+        self.vision.edit_layout = true;
+        if self.vision.layout_reference.is_some() {
+            self.load_layout_reference();
+        }
+        self.vision.message = format!("Loaded the saved layout for tab {tab_index}.");
+    }
+
+    #[allow(dead_code)]
+    fn load_layout_reference(&mut self) {
+        let Some(path) = self.vision.layout_reference.clone() else {
+            self.vision.message = "Set a reference PNG path first.".to_string();
+            return;
+        };
+        let resolved = resolve_relative(&self.calibration_path(), &path);
+        match CapturedImage::load_png(&resolved) {
+            Ok(image) => {
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [image.width as usize, image.height as usize],
+                    &image.to_rgba(),
+                );
+                self.vision.layout_texture = Some(self.ctx.load_texture(
+                    "layout-reference",
+                    color,
+                    egui::TextureOptions::LINEAR,
+                ));
+                self.vision.message = format!("Loaded layout reference {}.", resolved.display());
+            }
+            Err(error) => {
+                self.vision.layout_texture = None;
+                self.vision.message = format!("Cannot load layout reference: {error}");
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn save_tab_layout(&mut self) {
+        let Some(rect) = self.vision.layout_rect else {
+            self.vision.message = "Place the layout overlay first.".to_string();
+            return;
+        };
+        if self.vision.layout_slots.is_empty() {
+            self.vision.message = "The layout has no slots.".to_string();
+            return;
+        }
+        let layout = TabLayout {
+            reference: self.vision.layout_reference.clone(),
+            rect,
+            slots: self.vision.layout_slots.clone(),
+        };
+        let tab_index = self.vision.tab_index;
+        let path = self.calibration_path();
+        let outcome = if let Some(calibration) = self.calibration.as_mut() {
+            let Some(tab) = calibration
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.index == tab_index)
+            else {
+                self.vision.message =
+                    "Create the tab content grid for this index first.".to_string();
+                return;
+            };
+            tab.layout = Some(layout);
+            calibration
+                .save(&path)
+                .map(|()| format!("Saved layout for tab {tab_index} to {}.", path.display()))
+                .map_err(|error| format!("Cannot save layout: {error}"))
+        } else {
+            Err("Load a calibration first.".to_string())
+        };
+        match outcome {
+            Ok(message) => {
+                self.vision.message = message.clone();
+                self.status = message;
+            }
+            Err(message) => {
+                self.vision.message = message.clone();
+                self.status = message;
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn remove_tab_layout(&mut self) {
+        let tab_index = self.vision.tab_index;
+        let path = self.calibration_path();
+        let outcome = if let Some(calibration) = self.calibration.as_mut() {
+            let Some(tab) = calibration
+                .tabs
+                .iter_mut()
+                .find(|tab| tab.index == tab_index)
+            else {
+                return;
+            };
+            tab.layout = None;
+            calibration
+                .save(&path)
+                .map(|()| format!("Removed layout for tab {tab_index}."))
+                .map_err(|error| format!("Cannot save calibration: {error}"))
+        } else {
+            return;
+        };
+        match outcome {
+            Ok(message) => {
+                self.vision.layout_rect = None;
+                self.vision.layout_slots.clear();
+                self.vision.layout_texture = None;
+                self.vision.message = message.clone();
+                self.status = message;
+            }
+            Err(message) => {
+                self.vision.message = message.clone();
+                self.status = message;
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     fn item_editor(&mut self, ui: &mut egui::Ui) {
         ui.heading("Item sources");
         ui.label(
@@ -989,15 +1821,19 @@ impl PoEApp {
                                     .desired_width(210.0),
                             );
                             let is_tab = matches!(item.source, ItemSource::Tab { .. });
+                            let is_layout = matches!(item.source, ItemSource::Layout { .. });
                             ui.horizontal(|ui| {
-                                if ui.selectable_label(!is_tab, "Inventory").clicked() {
+                                if ui
+                                    .selectable_label(!is_tab && !is_layout, "Inventory")
+                                    .clicked()
+                                {
                                     item.source = ItemSource::Inventory { x: 0.5, y: 0.5 };
                                 }
                                 let tab_enabled = first_tab.is_some();
                                 if ui
                                     .add_enabled(
                                         tab_enabled,
-                                        egui::Button::new("Tab").selected(is_tab),
+                                        egui::Button::new("Grid").selected(is_tab),
                                     )
                                     .clicked()
                                 {
@@ -1005,6 +1841,17 @@ impl PoEApp {
                                         tab: first_tab.unwrap_or(0),
                                         column: 0,
                                         row: 0,
+                                    };
+                                }
+                                if ui
+                                    .add_enabled(
+                                        tab_enabled,
+                                        egui::Button::new("Layout").selected(is_layout),
+                                    )
+                                    .clicked()
+                                {
+                                    item.source = ItemSource::Layout {
+                                        tab: first_tab.unwrap_or(0),
                                     };
                                 }
                             });
@@ -1029,6 +1876,13 @@ impl PoEApp {
                                         ui.add(egui::DragValue::new(column).range(0..=63));
                                         ui.label("row");
                                         ui.add(egui::DragValue::new(row).range(0..=63));
+                                    });
+                                }
+                                ItemSource::Layout { tab } => {
+                                    ui.horizontal(|ui| {
+                                        ui.label("tab");
+                                        ui.add(egui::DragValue::new(tab).range(0..=255));
+                                        ui.label("layout slot");
                                     });
                                 }
                             }
@@ -1348,8 +2202,9 @@ impl PoEApp {
     fn calibrate_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Calibration");
         ui.label(format!(
-            "Focus Path of Exile, hover the requested slot, then press {}. \
-             A panel guard is an optional pixel probe on a stable part of the open stash/inventory.",
+            "Primary: place currency squares on a stash screenshot or pattern. \
+             Fallback: focus Path of Exile, hover the requested slot, then press {}. \
+             Advanced guard and tab-switching setup is at the bottom.",
             self.config.hotkeys.calibrate
         ));
         path_row(
@@ -1384,19 +2239,22 @@ impl PoEApp {
             ui.label("Waiting for F8...");
         }
         ui.separator();
-        if let Some(calibration) = &self.calibration {
-            ui.label(calibration_summary(calibration));
-        }
+        self.currency_layout_editor(ui);
         ui.separator();
-        ui.push_id("vision-editor", |ui| {
+        ui.collapsing("Advanced: guard and tab switching", |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("vision-scroll")
-                .max_height(420.0)
+                .max_height(480.0)
                 .show(ui, |ui| {
                     self.vision_editor(ui);
-                    ui.separator();
-                    self.item_editor(ui);
                 });
+        });
+        ui.collapsing("Calibration summary", |ui| {
+            if let Some(calibration) = &self.calibration {
+                ui.label(calibration_summary(calibration));
+            } else {
+                ui.label("No calibration loaded.");
+            }
         });
     }
 
@@ -1844,6 +2702,16 @@ fn vision_target_label(target: VisionTarget) -> &'static str {
     }
 }
 
+fn rect_to_screen(frame: egui::Rect, rect: NormRect) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(
+            frame.left() + rect.x * frame.width(),
+            frame.top() + rect.y * frame.height(),
+        ),
+        egui::vec2(rect.w * frame.width(), rect.h * frame.height()),
+    )
+}
+
 fn drag_rect(frame: egui::Rect, start: egui::Pos2, current: egui::Pos2) -> Option<NormRect> {
     let clamp = |point: egui::Pos2| {
         egui::pos2(
@@ -1887,6 +2755,43 @@ fn save_crop(
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let path = dir.join(filename);
     crop.save_png(&path).map_err(|error| error.to_string())?;
+    Ok(PathBuf::from("calibration-templates").join(filename))
+}
+
+fn hit_currency(
+    frame: egui::Rect,
+    positions: &BTreeMap<String, NormPoint>,
+    pointer: egui::Pos2,
+) -> Option<String> {
+    let mut best: Option<(f32, String)> = None;
+    for key in Calibration::currency_targets() {
+        if let Some(point) = positions.get(*key) {
+            let center = egui::pos2(
+                frame.left() + point.x * frame.width(),
+                frame.top() + point.y * frame.height(),
+            );
+            let distance = center.distance(pointer);
+            if distance <= 18.0 && best.as_ref().is_none_or(|(best, _)| distance < *best) {
+                best = Some((distance, (*key).to_string()));
+            }
+        }
+    }
+    best.map(|(_, key)| key)
+}
+
+fn save_currency_image(
+    image: &CapturedImage,
+    calibration_path: &Path,
+    filename: &str,
+) -> Result<PathBuf, String> {
+    let dir = calibration_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("calibration-templates");
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let path = dir.join(filename);
+    image.save_png(&path).map_err(|error| error.to_string())?;
     Ok(PathBuf::from("calibration-templates").join(filename))
 }
 
@@ -1964,6 +2869,23 @@ fn calibration_summary(calibration: &Calibration) -> String {
                 "item {key:<6} {} tab {tab} cell ({column}, {row})\n",
                 item.display_name
             )),
+            ItemSource::Layout { tab } => out.push_str(&format!(
+                "item {key:<6} {} tab {tab} layout\n",
+                item.display_name
+            )),
+        }
+    }
+    if let Some(layout) = &calibration.currency_layout {
+        out.push_str(&format!(
+            "currency layout: tab {}, {} positions\n",
+            layout
+                .tab
+                .map(|tab| tab.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            layout.positions.len()
+        ));
+        for (key, point) in &layout.positions {
+            out.push_str(&format!("  {key:<10} ({:.2}, {:.2})\n", point.x, point.y));
         }
     }
     out

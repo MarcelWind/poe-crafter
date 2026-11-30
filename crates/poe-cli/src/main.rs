@@ -1331,6 +1331,23 @@ fn print_calibration(calibration: &Calibration, path: &Path) {
                 "  item {key:<10} {}, tab {tab} cell ({column}, {row})",
                 item.display_name
             ),
+            poe_input::ItemSource::Layout { tab } => println!(
+                "  item {key:<10} {}, tab {tab} layout slot",
+                item.display_name
+            ),
+        }
+    }
+    if let Some(layout) = &calibration.currency_layout {
+        println!(
+            "  currency layout: tab {}, {} positions",
+            layout
+                .tab
+                .map(|tab| tab.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            layout.positions.len()
+        );
+        for (key, point) in &layout.positions {
+            println!("    {key:<12} ({:.2}, {:.2})", point.x, point.y);
         }
     }
 }

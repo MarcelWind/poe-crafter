@@ -24,6 +24,8 @@ struct LoadedGuard {
 
 struct LoadedStrip {
     region: NormRect,
+    previous_button: Option<NormPoint>,
+    next_button: Option<NormPoint>,
 }
 
 struct LoadedTab {
@@ -65,11 +67,15 @@ impl VisionEngine {
         if let Some(strip) = &calibration.strips.horizontal {
             strips.push(LoadedStrip {
                 region: strip.region,
+                previous_button: strip.previous_button,
+                next_button: strip.next_button,
             });
         }
         if let Some(strip) = &calibration.strips.vertical {
             strips.push(LoadedStrip {
                 region: strip.region,
+                previous_button: strip.previous_button,
+                next_button: strip.next_button,
             });
         }
         let mut tabs = Vec::new();
@@ -187,8 +193,7 @@ impl Win32GameIo {
             return Ok(());
         };
         for currency in currencies {
-            if let Some(ItemSource::Tab { tab, .. }) = self.calibration.item_source(currency.key())
-            {
+            if let Some(tab) = self.calibration.source_tab(currency.key()) {
                 if tab != item_tab {
                     return Err(InputError::Vision(format!(
                         "item anchor is inside tab {item_tab} but `{}` comes from tab {tab}; place the item in the player inventory or keep all sources in the same tab",
@@ -208,6 +213,11 @@ impl Win32GameIo {
 
     fn currency_source(&self, currency: Currency) -> Result<(NormPoint, Option<u32>), IoError> {
         let key = currency.key();
+        if let Some(layout) = &self.calibration.currency_layout {
+            if let Some(point) = layout.positions.get(key) {
+                return Ok((*point, layout.tab));
+            }
+        }
         let source = self
             .calibration
             .item_source(key)
@@ -222,6 +232,21 @@ impl Win32GameIo {
                 let point = tab_config.content.cell_center(column, row).ok_or_else(|| {
                     IoError::Input(format!(
                         "item `{key}` cell ({column}, {row}) is outside tab {tab}"
+                    ))
+                })?;
+                Ok((point, Some(tab)))
+            }
+            ItemSource::Layout { tab } => {
+                let tab_config = self
+                    .calibration
+                    .tab(tab)
+                    .ok_or_else(|| IoError::MissingCalibration(format!("tab {tab} for `{key}`")))?;
+                let layout = tab_config.layout.as_ref().ok_or_else(|| {
+                    IoError::MissingCalibration(format!("tab {tab} layout for `{key}`"))
+                })?;
+                let point = layout.slot_point(key).ok_or_else(|| {
+                    IoError::MissingCalibration(format!(
+                        "item `{key}` is not present in tab {tab} layout"
                     ))
                 })?;
                 Ok((point, Some(tab)))
@@ -433,11 +458,23 @@ impl Win32GameIo {
         ] {
             for _ in 0..steps {
                 self.check_action_gate()?;
-                let Some(strip) = self.vision.strips.get(strip_index) else {
+                let Some((button, center)) = self.vision.strips.get(strip_index).map(|strip| {
+                    (
+                        if delta > 0 {
+                            strip.next_button
+                        } else {
+                            strip.previous_button
+                        },
+                        strip.region.center(),
+                    )
+                }) else {
                     break;
                 };
-                let center = strip.region.center();
-                self.game.scroll_point(center, delta).map_err(map_input)?;
+                if let Some(button) = button {
+                    self.game.click_point(button, true).map_err(map_input)?;
+                } else {
+                    self.game.scroll_point(center, delta).map_err(map_input)?;
+                }
                 self.sleep(120);
                 if self.try_select_tab(tab_index, Some(strip_index))? {
                     return Ok(());

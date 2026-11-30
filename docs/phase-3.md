@@ -89,9 +89,12 @@ translation and scale tolerance before each client action. The legacy `panel`
 probe is still accepted as a single-pixel fallback. A mismatch aborts before the
 next click; runs without any guard are allowed with a warning.
 
-Stash-tab sources are configured in `calibration.toml` schema 2. Use the UI
-screenshot editor for strip/content rectangles, tab templates, and item
-`(tab, column, row)` mappings. The CLI keeps point capture for legacy targets.
+The primary UI calibration is the Currency tab layout editor: capture a stash
+screenshot or load the comparison pattern, then drag each supported currency's
+square to its slot. The manual target points at the top of the page remain the
+fallback. Guard, strip, tab-template, and strip-scroll-button setup is in the
+collapsed advanced section at the bottom. The CLI keeps point capture for legacy
+targets and prints saved currency-layout positions with `--list`.
 
 Coordinates are normalized to the game client area, so moving the window does
 not invalidate them. Use windowed or borderless mode; exclusive fullscreen is

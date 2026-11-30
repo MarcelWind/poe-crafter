@@ -94,6 +94,15 @@ impl CapturedImage {
         data
     }
 
+    pub fn load_png(path: &Path) -> Result<Self, VisionError> {
+        let image = image::open(path)?.to_rgba8();
+        let mut bgra = Vec::with_capacity((image.width() * image.height() * 4) as usize);
+        for pixel in image.pixels() {
+            bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+        Ok(Self::new(image.width(), image.height(), bgra))
+    }
+
     pub fn save_png(&self, path: &Path) -> Result<(), VisionError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;

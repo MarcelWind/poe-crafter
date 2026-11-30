@@ -234,6 +234,10 @@ impl ImageGuard {
 #[serde(deny_unknown_fields)]
 pub struct StripConfig {
     pub region: NormRect,
+    #[serde(default)]
+    pub previous_button: Option<NormPoint>,
+    #[serde(default)]
+    pub next_button: Option<NormPoint>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -275,6 +279,31 @@ impl GridConfig {
     }
 }
 
+/// A reference layout for an irregular tab (for example the currency tab).
+/// Slot points are normalized inside the reference image; `rect` places that
+/// reference image in client space. The client point is the linear transform
+/// `rect.origin + slot * rect.size`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TabLayout {
+    #[serde(default)]
+    pub reference: Option<PathBuf>,
+    pub rect: NormRect,
+    #[serde(default)]
+    pub slots: BTreeMap<String, NormPoint>,
+}
+
+impl TabLayout {
+    pub fn slot_point(&self, key: &str) -> Option<NormPoint> {
+        let slot = self.slots.get(key)?;
+        let point = NormPoint::new(
+            self.rect.x + slot.x * self.rect.w,
+            self.rect.y + slot.y * self.rect.h,
+        );
+        point.is_valid().then_some(point)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TabConfig {
@@ -287,6 +316,8 @@ pub struct TabConfig {
     #[serde(default)]
     pub unselected: Option<PathBuf>,
     pub content: GridConfig,
+    #[serde(default)]
+    pub layout: Option<TabLayout>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -294,6 +325,7 @@ pub struct TabConfig {
 pub enum ItemSource {
     Inventory { x: f32, y: f32 },
     Tab { tab: u32, column: u32, row: u32 },
+    Layout { tab: u32 },
 }
 
 impl ItemSource {
@@ -307,7 +339,7 @@ impl ItemSource {
     pub fn point(&self) -> Option<NormPoint> {
         match self {
             Self::Inventory { x, y } => Some(NormPoint::new(*x, *y)),
-            Self::Tab { .. } => None,
+            Self::Tab { .. } | Self::Layout { .. } => None,
         }
     }
 }
@@ -317,6 +349,25 @@ impl ItemSource {
 pub struct ItemConfig {
     pub display_name: String,
     pub source: ItemSource,
+}
+
+/// Primary currency calibration: a screenshot/pattern image plus direct
+/// client-normalized points for each supported currency. When a position is
+/// present it takes precedence over the legacy manual points and item sources.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CurrencyLayout {
+    /// Last captured stash screenshot used for positioning.
+    #[serde(default)]
+    pub image: Option<PathBuf>,
+    /// Fallback image used for display and comparison when no screenshot exists.
+    #[serde(default)]
+    pub pattern: Option<PathBuf>,
+    /// Optional stash tab to switch to before clicking these positions.
+    #[serde(default)]
+    pub tab: Option<u32>,
+    #[serde(default)]
+    pub positions: BTreeMap<String, NormPoint>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -343,6 +394,8 @@ pub struct Calibration {
     pub tabs: Vec<TabConfig>,
     #[serde(default)]
     pub items: BTreeMap<String, ItemConfig>,
+    #[serde(default)]
+    pub currency_layout: Option<CurrencyLayout>,
 }
 
 #[derive(Debug, Error)]
@@ -375,6 +428,7 @@ impl Calibration {
             strips: Strips::default(),
             tabs: Vec::new(),
             items: BTreeMap::new(),
+            currency_layout: None,
         }
     }
 
@@ -522,6 +576,13 @@ impl Calibration {
         }
         for (name, strip) in self.strips.iter() {
             validate_rect(&format!("{name} strip"), strip.region)?;
+            if strip.previous_button.is_some_and(|point| !point.is_valid())
+                || strip.next_button.is_some_and(|point| !point.is_valid())
+            {
+                return Err(CalibrationError::Invalid(format!(
+                    "{name} strip scroll button is outside 0..=1"
+                )));
+            }
         }
         let mut indices = std::collections::BTreeSet::new();
         for tab in &self.tabs {
@@ -548,11 +609,42 @@ impl Calibration {
             if let Some(unselected) = &tab.unselected {
                 validate_template_path(&format!("tab {} unselected", tab.index), unselected)?;
             }
+            if let Some(layout) = &tab.layout {
+                validate_rect(&format!("tab {} layout", tab.index), layout.rect)?;
+                if layout.slots.is_empty() {
+                    return Err(CalibrationError::Invalid(format!(
+                        "tab {} layout has no slots",
+                        tab.index
+                    )));
+                }
+                if let Some(reference) = &layout.reference {
+                    validate_template_path(
+                        &format!("tab {} layout reference", tab.index),
+                        reference,
+                    )?;
+                }
+                for (slot_key, slot) in &layout.slots {
+                    if slot_key.trim().is_empty() {
+                        return Err(CalibrationError::Invalid(format!(
+                            "tab {} layout has an empty slot key",
+                            tab.index
+                        )));
+                    }
+                    if !slot.is_valid() {
+                        return Err(CalibrationError::Invalid(format!(
+                            "tab {} slot `{slot_key}` is outside 0..=1",
+                            tab.index
+                        )));
+                    }
+                }
+            }
         }
-        let has_tab_source = self
-            .items
-            .values()
-            .any(|item| matches!(item.source, ItemSource::Tab { .. }));
+        let has_tab_source = self.items.values().any(|item| {
+            matches!(
+                item.source,
+                ItemSource::Tab { .. } | ItemSource::Layout { .. }
+            )
+        });
         if has_tab_source && self.strips.horizontal.is_none() && self.strips.vertical.is_none() {
             return Err(CalibrationError::Invalid(
                 "tab item sources are configured but no tab strip region is calibrated".to_string(),
@@ -585,6 +677,50 @@ impl Calibration {
                         )));
                     }
                 }
+                ItemSource::Layout { tab } => {
+                    let Some(tab_config) = self.tab(*tab) else {
+                        return Err(CalibrationError::Invalid(format!(
+                            "item `{key}` references unknown tab {tab}"
+                        )));
+                    };
+                    let Some(layout) = &tab_config.layout else {
+                        return Err(CalibrationError::Invalid(format!(
+                            "item `{key}` uses tab {tab} layout but that tab has no layout"
+                        )));
+                    };
+                    if !layout.slots.contains_key(key) {
+                        return Err(CalibrationError::Invalid(format!(
+                            "item `{key}` is not present in tab {tab} layout slots"
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(layout) = &self.currency_layout {
+            for (key, point) in &layout.positions {
+                if key.trim().is_empty() {
+                    return Err(CalibrationError::Invalid(
+                        "currency layout has an empty position key".to_string(),
+                    ));
+                }
+                if !point.is_valid() {
+                    return Err(CalibrationError::Invalid(format!(
+                        "currency layout position `{key}` is outside 0..=1"
+                    )));
+                }
+            }
+            if let Some(image) = &layout.image {
+                validate_template_path("currency layout image", image)?;
+            }
+            if let Some(pattern) = &layout.pattern {
+                validate_template_path("currency layout pattern", pattern)?;
+            }
+            if let Some(tab) = layout.tab {
+                if self.tab(tab).is_none() {
+                    return Err(CalibrationError::Invalid(format!(
+                        "currency layout references unknown tab {tab}"
+                    )));
+                }
             }
         }
         Ok(())
@@ -608,6 +744,21 @@ impl Calibration {
             check(&format!("tab {} selected", tab.index), &tab.selected)?;
             if let Some(unselected) = &tab.unselected {
                 check(&format!("tab {} unselected", tab.index), unselected)?;
+            }
+            if let Some(reference) = tab
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.reference.as_ref())
+            {
+                check(&format!("tab {} layout reference", tab.index), reference)?;
+            }
+        }
+        if let Some(layout) = &self.currency_layout {
+            if let Some(image) = &layout.image {
+                check("currency layout image", image)?;
+            }
+            if let Some(pattern) = &layout.pattern {
+                check("currency layout pattern", pattern)?;
             }
         }
         Ok(())
@@ -678,15 +829,24 @@ impl Calibration {
         region: NormRect,
     ) -> Result<(), CalibrationError> {
         validate_rect(&format!("{orientation} strip"), region)?;
-        let strip = Some(StripConfig { region });
-        match orientation {
-            "horizontal" => self.strips.horizontal = strip,
-            "vertical" => self.strips.vertical = strip,
+        let existing = match orientation {
+            "horizontal" => self.strips.horizontal.clone(),
+            "vertical" => self.strips.vertical.clone(),
             other => {
                 return Err(CalibrationError::Invalid(format!(
                     "unknown strip orientation `{other}`"
                 )))
             }
+        };
+        let strip = Some(StripConfig {
+            region,
+            previous_button: existing.as_ref().and_then(|strip| strip.previous_button),
+            next_button: existing.as_ref().and_then(|strip| strip.next_button),
+        });
+        match orientation {
+            "horizontal" => self.strips.horizontal = strip,
+            "vertical" => self.strips.vertical = strip,
+            _ => unreachable!(),
         }
         Ok(())
     }
@@ -725,6 +885,19 @@ impl Calibration {
         self.currencies.get(key).copied().map(ItemSource::inventory)
     }
 
+    /// The tab a currency source needs before its slot can be clicked.
+    pub fn source_tab(&self, key: &str) -> Option<u32> {
+        if let Some(layout) = &self.currency_layout {
+            if layout.positions.contains_key(key) {
+                return layout.tab;
+            }
+        }
+        match self.item_source(key) {
+            Some(ItemSource::Tab { tab, .. } | ItemSource::Layout { tab }) => Some(tab),
+            _ => None,
+        }
+    }
+
     pub fn display_name(&self, key: &str) -> Option<&str> {
         self.items.get(key).map(|item| item.display_name.as_str())
     }
@@ -736,12 +909,21 @@ impl Calibration {
         if target == TARGET_PANEL {
             return self.panel.map(|panel| panel.point);
         }
+        if let Some(layout) = &self.currency_layout {
+            if let Some(point) = layout.positions.get(target) {
+                return Some(*point);
+            }
+        }
         if let Some(item) = self.items.get(target) {
             return match &item.source {
                 ItemSource::Inventory { x, y } => Some(NormPoint::new(*x, *y)),
                 ItemSource::Tab { tab, column, row } => self
                     .tab(*tab)
                     .and_then(|tab| tab.content.cell_center(*column, *row)),
+                ItemSource::Layout { tab } => self
+                    .tab(*tab)
+                    .and_then(|tab| tab.layout.as_ref())
+                    .and_then(|layout| layout.slot_point(target)),
             };
         }
         self.currencies.get(target).copied()
@@ -758,6 +940,10 @@ impl Calibration {
                     self.panel.is_none()
                 } else {
                     self.item_source(target).is_none()
+                        && !self
+                            .currency_layout
+                            .as_ref()
+                            .is_some_and(|layout| layout.positions.contains_key(target))
                 }
             })
             .map(|target| (*target).to_string())
@@ -845,6 +1031,7 @@ pub fn resolve_relative(base_file: &Path, relative: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::currency_layout::currency_tab_layout;
 
     #[test]
     fn default_path_is_local() {
@@ -997,6 +1184,7 @@ y = 0.2
                 columns: 12,
                 rows: 12,
             },
+            layout: None,
         };
         calibration.upsert_tab(tab).unwrap();
         calibration.set_item(
@@ -1033,6 +1221,7 @@ y = 0.2
                     columns: 2,
                     rows: 2,
                 },
+                layout: None,
             })
             .unwrap();
         calibration.set_item(
@@ -1081,6 +1270,10 @@ y = 0.2
         calibration
             .set_strip("horizontal", NormRect::new(0.0, 0.02, 0.6, 0.03))
             .unwrap();
+        if let Some(strip) = calibration.strips.horizontal.as_mut() {
+            strip.previous_button = Some(NormPoint::new(0.01, 0.03));
+            strip.next_button = Some(NormPoint::new(0.59, 0.03));
+        }
         calibration
             .set_strip("vertical", NormRect::new(0.84, 0.1, 0.03, 0.6))
             .unwrap();
@@ -1096,6 +1289,7 @@ y = 0.2
                     columns: 12,
                     rows: 12,
                 },
+                layout: Some(currency_tab_layout(NormRect::new(0.1, 0.1, 0.5, 0.5))),
             })
             .unwrap();
         calibration.set_item(
@@ -1116,6 +1310,19 @@ y = 0.2
                 source: ItemSource::Inventory { x: 0.1, y: 0.2 },
             },
         );
+        calibration.set_item(
+            "scour",
+            ItemConfig {
+                display_name: "Orb of Scouring".to_string(),
+                source: ItemSource::Layout { tab: 0 },
+            },
+        );
+        calibration.currency_layout = Some(CurrencyLayout {
+            image: None,
+            pattern: None,
+            tab: Some(0),
+            positions: BTreeMap::from([("alt".to_string(), NormPoint::new(0.22, 0.33))]),
+        });
         calibration.save(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("schema = 2"));
@@ -1135,6 +1342,16 @@ y = 0.2
                 row: 1,
             })
         );
+        assert_eq!(
+            loaded.item_source("scour"),
+            Some(ItemSource::Layout { tab: 0 })
+        );
+        assert!(loaded.point("scour").is_some());
+        assert_eq!(loaded.currency_layout, calibration.currency_layout);
+        assert_eq!(
+            loaded.strips.horizontal.as_ref().unwrap().previous_button,
+            Some(NormPoint::new(0.01, 0.03))
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1150,6 +1367,7 @@ y = 0.2
                 columns: 4,
                 rows: 4,
             },
+            layout: None,
         }
     }
 
@@ -1219,6 +1437,108 @@ y = 0.2
                 row: 2,
             })
         );
+    }
+
+    #[test]
+    fn currency_layout_takes_precedence_and_routes_tab_switching() {
+        let mut calibration = Calibration::empty();
+        calibration
+            .set_target("alt", NormPoint::new(0.1, 0.1))
+            .unwrap();
+        calibration
+            .set_strip("horizontal", NormRect::new(0.0, 0.0, 0.6, 0.05))
+            .unwrap();
+        calibration
+            .upsert_tab(sample_tab(PathBuf::from("selected.png")))
+            .unwrap();
+        calibration.currency_layout = Some(CurrencyLayout {
+            image: None,
+            pattern: None,
+            tab: Some(0),
+            positions: BTreeMap::from([("alt".to_string(), NormPoint::new(0.2, 0.3))]),
+        });
+        calibration.validate().unwrap();
+        assert_eq!(calibration.point("alt"), Some(NormPoint::new(0.2, 0.3)));
+        assert_eq!(calibration.source_tab("alt"), Some(0));
+        assert!(calibration.missing(&["alt"]).is_empty());
+        assert_eq!(
+            calibration.item_source("alt"),
+            Some(ItemSource::inventory(NormPoint::new(0.1, 0.1)))
+        );
+    }
+
+    #[test]
+    fn strip_buttons_validate_and_survive_region_updates() {
+        let mut calibration = Calibration::empty();
+        calibration
+            .set_strip("horizontal", NormRect::new(0.0, 0.0, 0.6, 0.05))
+            .unwrap();
+        if let Some(strip) = calibration.strips.horizontal.as_mut() {
+            strip.previous_button = Some(NormPoint::new(0.01, 0.03));
+            strip.next_button = Some(NormPoint::new(0.59, 0.03));
+        }
+        calibration.validate().unwrap();
+        calibration
+            .set_strip("horizontal", NormRect::new(0.0, 0.01, 0.6, 0.05))
+            .unwrap();
+        let strip = calibration.strips.horizontal.as_ref().unwrap();
+        assert_eq!(strip.previous_button, Some(NormPoint::new(0.01, 0.03)));
+        assert_eq!(strip.next_button, Some(NormPoint::new(0.59, 0.03)));
+
+        calibration
+            .strips
+            .horizontal
+            .as_mut()
+            .unwrap()
+            .previous_button = Some(NormPoint::new(1.2, 0.0));
+        assert!(calibration.validate().is_err());
+    }
+
+    #[test]
+    fn save_rejects_missing_currency_layout_image() {
+        let dir = std::env::temp_dir().join("poe-crafter-missing-layout-image-test");
+        let path = dir.join("calibration.toml");
+        let mut calibration = Calibration::empty();
+        calibration.currency_layout = Some(CurrencyLayout {
+            image: Some(PathBuf::from("calibration-templates/missing.png")),
+            pattern: None,
+            tab: None,
+            positions: BTreeMap::from([("alt".to_string(), NormPoint::new(0.2, 0.3))]),
+        });
+        assert!(calibration.save(&path).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn layout_item_requires_tab_layout_and_slot() {
+        let mut calibration = Calibration::empty();
+        calibration
+            .set_strip("horizontal", NormRect::new(0.0, 0.0, 0.5, 0.05))
+            .unwrap();
+        calibration
+            .upsert_tab(sample_tab(PathBuf::from("selected.png")))
+            .unwrap();
+        calibration.set_item(
+            "scour",
+            ItemConfig {
+                display_name: "Orb of Scouring".to_string(),
+                source: ItemSource::Layout { tab: 0 },
+            },
+        );
+        assert!(calibration.validate().is_err());
+
+        calibration.tabs[0].layout = Some(currency_tab_layout(NormRect::new(0.1, 0.1, 0.5, 0.5)));
+        calibration.validate().unwrap();
+        assert!(calibration.point("scour").is_some());
+
+        calibration.set_item(
+            "not_in_layout",
+            ItemConfig {
+                display_name: "Not In Layout".to_string(),
+                source: ItemSource::Layout { tab: 0 },
+            },
+        );
+        assert!(calibration.validate().is_err());
     }
 
     #[test]

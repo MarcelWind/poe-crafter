@@ -72,6 +72,26 @@ absolute, UNC, and `..` paths are rejected. Saving also refuses a guarded or
 tabbed calibration when a referenced template file is missing, so capture the
 selected template before expecting the saved config to run.
 
+### Currency tab layout
+
+The primary calibration method is the Currency tab layout editor. Capture a
+stash screenshot (or load the comparison pattern PNG); the screenshot is shown
+if available, otherwise the pattern. The supported currencies are listed with
+client-normalized coordinates. Select a currency to highlight its square and
+drag the square to the matching slot, or edit the two-decimal coordinates
+directly. "Use game defaults" reseeds the squares from the built-in
+currency-tab map.
+
+Saving writes `[currency_layout]` with the positions, optional tab association,
+and the image/pattern paths. The bot uses these positions first; the manual
+target points at the top of the Calibrate tab are the fallback. If a tab is
+associated, the existing tab-switching templates are used before clicking.
+
+Guard, strip, tab-template, and strip-scroll-button configuration lives in the
+collapsed "Advanced: guard and tab switching" section at the bottom of the
+Calibrate tab. The reference/pattern image is for display and comparison; an
+optional pattern PNG can be loaded there.
+
 `prepare_source` identifies the selected tab from the selected templates,
 finds the target tab with its unselected/selected template, clicks the match
 center, verifies the selected template, and scrolls the identified strip with
