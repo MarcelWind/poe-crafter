@@ -128,9 +128,13 @@ and left-clicks the item once per use. It verifies the item identity and text
 fingerprint after every use; currency counts are compared when the stack is
 released. The configured stop hotkey cancels the run and releases Shift.
 
-The action delay is one Gaussian profile bounded by its mean and deviation:
+The action delay is one Gaussian profile bounded by its mean and deviation.
+`post_click_ms` controls how long to wait after clicking the item before reading
+it back:
 
 ```toml
+post_click_ms = 150
+
 [action]
 mean_ms = 60
 deviation_ms = 10

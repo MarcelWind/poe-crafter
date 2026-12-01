@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::result::Result;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use poe_session::{Currency, GameIo, IoError, WindowInfo};
@@ -15,11 +18,34 @@ const TAB_SCROLL_STEP: i32 = 120;
 const MAX_TAB_SCROLL_STEPS: usize = 5;
 const TAB_CLICK_ATTEMPTS: usize = 3;
 const TAB_SETTLE: u64 = 250;
+const GUARD_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const GUARD_MONITOR_TICK: Duration = Duration::from_millis(100);
 
+#[derive(Clone)]
 struct LoadedGuard {
     region: NormRect,
     template: GrayImage,
     params: MatchParams,
+}
+
+struct GuardStatus {
+    ok: AtomicBool,
+    error: Mutex<Option<String>>,
+}
+
+struct GuardMonitor {
+    status: Arc<GuardStatus>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for GuardMonitor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 struct LoadedStrip {
@@ -116,6 +142,7 @@ pub struct Win32GameIo {
     item_anchor: Option<NormPoint>,
     diagnostics_dir: PathBuf,
     verified_source: Option<(Currency, u32, Instant)>,
+    guard_monitor: Option<GuardMonitor>,
 }
 
 impl Win32GameIo {
@@ -132,6 +159,7 @@ impl Win32GameIo {
             item_anchor: None,
             diagnostics_dir: PathBuf::from("logs"),
             verified_source: None,
+            guard_monitor: None,
         })
     }
 
@@ -142,6 +170,70 @@ impl Win32GameIo {
 
     pub fn set_diagnostics_dir(&mut self, dir: PathBuf) {
         self.diagnostics_dir = dir;
+    }
+
+    /// Start a background panel-guard monitor.
+    ///
+    /// The first guard check runs synchronously so the session never starts
+    /// against a closed panel. After that, the expensive image match runs off
+    /// the crafting hot path, and the session only reads an atomic status.
+    pub fn start_guard_monitor(&mut self) -> Result<(), String> {
+        if self.guard_monitor.is_some() {
+            return Ok(());
+        }
+        let Some(guard) = self.vision.guard.clone() else {
+            return Ok(());
+        };
+        let status = Arc::new(GuardStatus {
+            ok: AtomicBool::new(false),
+            error: Mutex::new(None),
+        });
+        check_guard(&self.game, &guard, &self.diagnostics_dir)?;
+        status.ok.store(true, Ordering::Relaxed);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let game_title = self.calibration.game_title.clone();
+        let diagnostics_dir = self.diagnostics_dir.clone();
+        let thread_status = status.clone();
+        let thread_stop = stop.clone();
+        let handle = thread::spawn(move || {
+            let game = match Win32Game::find(&game_title) {
+                Ok(game) => game,
+                Err(error) => {
+                    set_guard_failure(&thread_status, format!("game window not found: {error}"));
+                    return;
+                }
+            };
+            let mut next = Instant::now() + GUARD_CHECK_INTERVAL;
+            loop {
+                while Instant::now() < next {
+                    if thread_stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let remaining = next.saturating_duration_since(Instant::now());
+                    thread::sleep(remaining.min(GUARD_MONITOR_TICK));
+                }
+                match check_guard(&game, &guard, &diagnostics_dir) {
+                    Ok(()) => {
+                        thread_status.ok.store(true, Ordering::Relaxed);
+                        if let Ok(mut error) = thread_status.error.lock() {
+                            *error = None;
+                        }
+                    }
+                    Err(error) => set_guard_failure(&thread_status, error),
+                }
+                if thread_stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                next = Instant::now() + GUARD_CHECK_INTERVAL;
+            }
+        });
+        self.guard_monitor = Some(GuardMonitor {
+            status,
+            stop,
+            handle: Some(handle),
+        });
+        Ok(())
     }
 
     /// Capture the live guard and selected tab without clicking. Used by the
@@ -390,24 +482,7 @@ impl Win32GameIo {
     }
 
     fn save_vision_failure(&self, image: &CapturedImage, label: &str, score: Option<f32>) {
-        let epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or_default();
-        let path = self
-            .diagnostics_dir
-            .join(format!("vision-{epoch}-{label}.png"));
-        if image.save_png(&path).is_ok() {
-            let details = format!(
-                "{{\"label\":\"{label}\",\"score\":{},\"width\":{},\"height\":{}}}\n",
-                score
-                    .map(|value| format!("{value:.4}"))
-                    .unwrap_or_else(|| "null".to_string()),
-                image.width,
-                image.height
-            );
-            let _ = std::fs::write(path.with_extension("json"), details);
-        }
+        save_vision_failure_image(&self.diagnostics_dir, image, label, score);
     }
 
     fn read_verified_stack(
@@ -510,6 +585,19 @@ impl GameIo for Win32GameIo {
     }
 
     fn preflight(&mut self) -> Result<(), IoError> {
+        if let Some(monitor) = &self.guard_monitor {
+            if monitor.status.ok.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let error = monitor
+                .status
+                .error
+                .lock()
+                .ok()
+                .and_then(|error| error.clone())
+                .unwrap_or_else(|| "panel guard failed".to_string());
+            return Err(IoError::Preflight(error));
+        }
         if let Some(guard) = &self.vision.guard {
             let (_, image, _, _) = self.capture_region(guard.region, guard.params.search_px)?;
             let candidate = image.to_gray().prepared();
@@ -638,6 +726,72 @@ fn pad_region(region: NormRect, pad_px: u32, client_width: i32, client_height: i
     NormRect::new(x, y, (right - x).max(0.0001), (bottom - y).max(0.0001))
 }
 
+fn check_guard(
+    game: &Win32Game,
+    guard: &LoadedGuard,
+    diagnostics_dir: &Path,
+) -> Result<(), String> {
+    let info = game.window_info().map_err(|error| error.to_string())?;
+    let padded = pad_region(
+        guard.region,
+        guard.params.search_px,
+        info.client_width,
+        info.client_height,
+    );
+    let image = game
+        .capture_rect(padded)
+        .map_err(|error| error.to_string())?;
+    let candidate = image.to_gray().prepared();
+    match best_match(&candidate, &guard.template, &guard.params) {
+        Some(result) if result.score >= guard.params.threshold => Ok(()),
+        Some(result) => {
+            save_vision_failure_image(diagnostics_dir, &image, "guard", Some(result.score));
+            Err(format!(
+                "panel guard score {:.3} is below {:.3}; is the stash/inventory open?",
+                result.score, guard.params.threshold
+            ))
+        }
+        None => {
+            save_vision_failure_image(diagnostics_dir, &image, "guard", None);
+            Err(
+                "panel guard could not be matched; check the guard template and client size"
+                    .to_string(),
+            )
+        }
+    }
+}
+
+fn set_guard_failure(status: &GuardStatus, error: String) {
+    status.ok.store(false, Ordering::Relaxed);
+    if let Ok(mut current) = status.error.lock() {
+        *current = Some(error);
+    }
+}
+
+fn save_vision_failure_image(
+    diagnostics_dir: &Path,
+    image: &CapturedImage,
+    label: &str,
+    score: Option<f32>,
+) {
+    let epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or_default();
+    let path = diagnostics_dir.join(format!("vision-{epoch}-{label}.png"));
+    if image.save_png(&path).is_ok() {
+        let details = format!(
+            "{{\"label\":\"{label}\",\"score\":{},\"width\":{},\"height\":{}}}\n",
+            score
+                .map(|value| format!("{value:.4}"))
+                .unwrap_or_else(|| "null".to_string()),
+            image.width,
+            image.height
+        );
+        let _ = std::fs::write(path.with_extension("json"), details);
+    }
+}
+
 pub fn map_input(error: InputError) -> IoError {
     match error {
         InputError::WindowNotFound => IoError::WindowNotFound,
@@ -655,5 +809,24 @@ pub fn map_input(error: InputError) -> IoError {
         )),
         InputError::Vision(message) => IoError::Preflight(message),
         InputError::Cancelled => IoError::Cancelled,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guard_failure_updates_shared_status() {
+        let status = GuardStatus {
+            ok: AtomicBool::new(true),
+            error: Mutex::new(None),
+        };
+        set_guard_failure(&status, "panel closed".to_string());
+        assert!(!status.ok.load(Ordering::Relaxed));
+        assert_eq!(
+            status.error.lock().expect("guard status").as_deref(),
+            Some("panel closed")
+        );
     }
 }

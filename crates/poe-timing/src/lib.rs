@@ -93,12 +93,15 @@ pub enum TimingError {
 pub struct DelaySettings {
     #[serde(default = "default_action")]
     pub action: DelayProfile,
+    #[serde(default = "default_post_click_ms")]
+    pub post_click_ms: u64,
 }
 
 impl Default for DelaySettings {
     fn default() -> Self {
         Self {
             action: default_action(),
+            post_click_ms: default_post_click_ms(),
         }
     }
 }
@@ -176,6 +179,11 @@ impl DelaySettings {
 
     pub fn validate(&self) -> Result<(), TimingError> {
         self.action.validate("action")?;
+        if self.post_click_ms > 10_000 {
+            return Err(TimingError::Invalid(
+                "post_click_ms must be <= 10000".to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -185,6 +193,10 @@ fn default_action() -> DelayProfile {
         mean_ms: 60.0,
         deviation_ms: 10.0,
     }
+}
+
+fn default_post_click_ms() -> u64 {
+    150
 }
 
 #[cfg(test)]
@@ -252,5 +264,21 @@ deviation_ms = 5.0
         )
         .unwrap();
         assert_eq!(settings.action.mean_ms, 30.0);
+        assert_eq!(settings.post_click_ms, 150);
+    }
+
+    #[test]
+    fn accepts_explicit_post_click_settle() {
+        let settings: DelaySettings = toml::from_str(
+            r#"
+post_click_ms = 60
+
+[action]
+mean_ms = 30.0
+deviation_ms = 5.0
+"#,
+        )
+        .unwrap();
+        assert_eq!(settings.post_click_ms, 60);
     }
 }

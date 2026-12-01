@@ -35,8 +35,8 @@ const CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(2_500);
 const MOVE_SETTLE: Duration = Duration::from_millis(20);
 const CLICK_SETTLE: Duration = Duration::from_millis(20);
 const POST_CLICK_SETTLE: Duration = Duration::from_millis(150);
-const KEY_SETTLE: Duration = Duration::from_millis(10);
-const CLIPBOARD_POLL: Duration = Duration::from_millis(60);
+const KEY_SETTLE: Duration = Duration::from_millis(5);
+const CLIPBOARD_POLL: Duration = Duration::from_millis(20);
 const HOLD_SETTLE: Duration = Duration::from_millis(80);
 const COPY_KEYS: [i32; 2] = [VK_CONTROL, 'C' as i32];
 
@@ -134,6 +134,7 @@ pub struct Win32Game {
     hwnd: HWND,
     title: String,
     action_delay: DelayProfile,
+    post_click_settle: Duration,
     rng: Rng,
     hotkeys: ParsedHotkeys,
 }
@@ -173,6 +174,7 @@ impl Win32Game {
             hwnd,
             title,
             action_delay: DelaySettings::default().action,
+            post_click_settle: POST_CLICK_SETTLE,
             rng: Rng::from_entropy(),
             hotkeys: ParsedHotkeys::default(),
         })
@@ -180,6 +182,10 @@ impl Win32Game {
 
     pub fn set_action_delay(&mut self, profile: DelayProfile) {
         self.action_delay = profile;
+    }
+
+    pub fn set_post_click_settle(&mut self, millis: u64) {
+        self.post_click_settle = Duration::from_millis(millis);
     }
 
     pub fn apply_hotkeys(&mut self, hotkeys: ParsedHotkeys) {
@@ -271,7 +277,7 @@ impl Win32Game {
         self.move_to(point)?;
         sleep(CLICK_SETTLE);
         self.mouse_click(left)?;
-        sleep(POST_CLICK_SETTLE);
+        sleep(self.post_click_settle);
         Ok(())
     }
 
@@ -281,7 +287,7 @@ impl Win32Game {
         self.move_to(point)?;
         sleep(MOVE_SETTLE);
         self.mouse_wheel(delta)?;
-        sleep(POST_CLICK_SETTLE);
+        sleep(self.post_click_settle);
         Ok(())
     }
 
@@ -433,7 +439,7 @@ impl Win32Game {
         self.move_to(item_point)?;
         self.wait_between_actions();
         self.mouse_click(true)?;
-        sleep(POST_CLICK_SETTLE);
+        sleep(self.post_click_settle);
         Ok(())
     }
 
@@ -471,7 +477,7 @@ impl Win32Game {
         self.move_to(item_point)?;
         sleep(MOVE_SETTLE);
         self.mouse_click(true)?;
-        sleep(POST_CLICK_SETTLE);
+        sleep(self.post_click_settle);
         if self.emergency_stop() {
             return Err(InputError::Cancelled);
         }
@@ -515,6 +521,10 @@ impl Win32Game {
         let (x, y) = point.to_screen(origin_x, origin_y, width, height);
         if x < origin_x || y < origin_y || x >= origin_x + width || y >= origin_y + height {
             return Err(InputError::PointOutsideWindow);
+        }
+        let current = cursor_pos()?;
+        if current.x == x && current.y == y {
+            return Ok(());
         }
         set_cursor(x, y)?;
         sleep(MOVE_SETTLE);

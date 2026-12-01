@@ -1414,6 +1414,7 @@ fn craft_run(args: CraftRunArgs<'_>) -> Result<()> {
         .with_context(|| format!("validating hotkey config {}", args.config.display()))?;
     let mut game = Win32Game::find(&calibration.game_title).context("finding game window")?;
     game.set_action_delay(delays.action);
+    game.set_post_click_settle(delays.post_click_ms);
     game.apply_hotkeys(hotkeys);
     let mut anchor = calibration.item;
     if args.item_at_cursor {
@@ -1439,6 +1440,10 @@ fn craft_run(args: CraftRunArgs<'_>) -> Result<()> {
     io.set_item_anchor(anchor);
     io.validate_item_anchor(&used_currencies)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
+    if !args.dry_run {
+        io.start_guard_monitor()
+            .map_err(|error| anyhow::anyhow!("panel guard: {error}"))?;
+    }
 
     let max_steps = if args.once || args.dry_run {
         1
@@ -1517,6 +1522,7 @@ fn print_delays(delays: &DelaySettings, path: &Path) {
         min.round(),
         max.round()
     );
+    println!("  post-click {}ms", delays.post_click_ms);
 }
 
 fn print_preview(preview: &poe_session::PreviewReport) {

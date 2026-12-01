@@ -188,6 +188,8 @@ Copy `delays.example.toml` to `delays.toml` and pass it with
 `--delays delays.toml`. The default is:
 
 ```toml
+post_click_ms = 150
+
 [action]
 mean_ms = 60
 deviation_ms = 10
@@ -195,7 +197,9 @@ deviation_ms = 10
 
 Delay samples are Gaussian and clamped to `mean_ms - deviation_ms` ..
 `mean_ms + deviation_ms`, so 60ms with 10ms deviation stays within 50-70ms.
-Set `deviation_ms = 0` for a fixed delay.
+Set `deviation_ms = 0` for a fixed delay. `post_click_ms` is the wait after
+clicking the item before reading it back; lower is faster but too low may read
+the item before the game applies the currency.
 `delays.toml` is local and git-ignored; the example file is tracked.
 
 Small fixed settle times remain around mouse movement, button down/up, key

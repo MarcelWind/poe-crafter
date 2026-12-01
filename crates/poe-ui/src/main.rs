@@ -2531,6 +2531,17 @@ impl PoEApp {
                     .interactive(false),
             );
         });
+        ui.horizontal(|ui| {
+            ui.label("Post-click settle");
+            timings_changed |= ui
+                .add(
+                    egui::DragValue::new(&mut self.delays.post_click_ms)
+                        .range(0..=2_000)
+                        .speed(1.0)
+                        .suffix(" ms"),
+                )
+                .changed();
+        });
         if timings_changed {
             if let Err(error) = self.delays.validate() {
                 ui.colored_label(
@@ -4847,6 +4858,7 @@ fn run_session_inner(request: &SessionRequest) -> Result<SessionResult, String> 
     let hotkeys = config.hotkeys.parse().map_err(|error| error.to_string())?;
     let mut game = Win32Game::find(&calibration.game_title).map_err(|error| error.to_string())?;
     game.set_action_delay(delays.action);
+    game.set_post_click_settle(delays.post_click_ms);
     game.apply_hotkeys(hotkeys);
     let info = game.window_info().map_err(|error| error.to_string())?;
     let item_anchor = match request.item_anchor {
@@ -4880,6 +4892,10 @@ fn run_session_inner(request: &SessionRequest) -> Result<SessionResult, String> 
     io.validate_item_anchor(&used_currencies)
         .map_err(|error| error.to_string())?;
     io.game.focus().map_err(|error| error.to_string())?;
+    if !request.dry_run {
+        io.start_guard_monitor()
+            .map_err(|error| format!("panel guard: {error}"))?;
+    }
 
     let config = SessionConfig {
         max_steps: request.max_steps,
