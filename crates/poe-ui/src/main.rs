@@ -643,7 +643,8 @@ impl PoEApp {
 
     fn start_screenshot(&mut self) {
         self.busy = true;
-        self.vision.message = "Capturing client screenshot...".to_string();
+        self.vision.message =
+            "Capturing client screenshot (cursor parked to clear hover UI)...".to_string();
         let sender = self.sender.clone();
         let title = self
             .calibration
@@ -652,9 +653,14 @@ impl PoEApp {
             .unwrap_or_else(|| "Path of Exile".to_string());
         thread::spawn(move || {
             let result = (|| -> Result<CapturedImage, String> {
-                let game = Win32Game::find(&title).map_err(|error| error.to_string())?;
+                let mut game = Win32Game::find(&title).map_err(|error| error.to_string())?;
                 game.focus().map_err(|error| error.to_string())?;
-                thread::sleep(Duration::from_millis(200));
+                // Park in the game world before capturing. Hovering the stash
+                // tab strip expands an extra tab-name row, which shifts the
+                // stash grid down and produces a screenshot that no longer
+                // matches the live layout during a run.
+                let _ = game.park_cursor(NormPoint::new(0.5, 0.5));
+                thread::sleep(Duration::from_millis(300));
                 game.capture_client().map_err(|error| error.to_string())
             })();
             let _ = sender.send(WorkerMessage::Screenshot(result));
@@ -863,6 +869,10 @@ impl PoEApp {
             .add_enabled(
                 !self.busy && !self.update_busy,
                 egui::Button::new("Capture stash screenshot"),
+            )
+            .on_hover_text(
+                "Keep the stash tab strip collapsed (no tab-name row above the grid). The \
+                 cursor is parked in the game world first so hover-only UI cannot shift the grid.",
             )
             .clicked()
         {

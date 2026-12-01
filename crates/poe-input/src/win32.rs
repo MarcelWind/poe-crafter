@@ -256,6 +256,14 @@ impl Win32Game {
         capture_screen_region(x, y, w, h)
     }
 
+    /// Move the cursor without clicking. Screenshot captures use this to clear
+    /// hover-only UI (such as an expanded stash tab strip) that would otherwise
+    /// shift the captured layout.
+    pub fn park_cursor(&mut self, point: NormPoint) -> Result<(), InputError> {
+        self.require_foreground()?;
+        self.move_to(point)
+    }
+
     /// Move, click once, and settle. Used for tab-strip selection.
     pub fn click_point(&mut self, point: NormPoint, left: bool) -> Result<(), InputError> {
         self.require_foreground()?;
