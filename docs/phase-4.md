@@ -43,8 +43,8 @@ the UI through a channel; Stop sets the session's cancel flag. The game is
 focused automatically before the session starts.
 
 A global start-hotkey monitor runs while the UI is open, so the start key works
-with Path of Exile focused. Stop, calibrate, and copy shortcuts are applied to
-the shared input layer used by the CLI and UI.
+with Path of Exile focused. Stop and calibrate shortcuts are applied to the
+shared input layer used by the CLI and UI.
 
 ## Vision guard and stash tabs
 

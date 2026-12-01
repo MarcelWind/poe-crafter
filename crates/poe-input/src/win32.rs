@@ -23,7 +23,7 @@ use winapi::um::winuser::{
     IsWindowVisible, ReleaseDC, SendInput, SetCursorPos, SetForegroundWindow, SetProcessDPIAware,
     ShowWindow, INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT, SW_RESTORE, VK_SHIFT,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, SW_RESTORE, VK_CONTROL, VK_SHIFT,
 };
 
 use crate::calibration::{Color, NormPoint, NormRect, PanelGuard};
@@ -38,6 +38,7 @@ const POST_CLICK_SETTLE: Duration = Duration::from_millis(150);
 const KEY_SETTLE: Duration = Duration::from_millis(10);
 const CLIPBOARD_POLL: Duration = Duration::from_millis(60);
 const HOLD_SETTLE: Duration = Duration::from_millis(80);
+const COPY_KEYS: [i32; 2] = [VK_CONTROL, 'C' as i32];
 
 #[derive(Debug, Error)]
 pub enum InputError {
@@ -364,11 +365,10 @@ impl Win32Game {
         self.move_to(point)?;
         self.require_foreground()?;
 
-        // Advanced Mod Descriptions is enabled, so the configured copy shortcut
+        // Advanced Mod Descriptions is enabled, so the game's Ctrl+C copy
         // already includes the affix headers, tiers, and roll ranges.
         self.clear_clipboard()?;
-        let copy = self.hotkeys.copy.keys().to_vec();
-        self.send_key_combo(&copy)?;
+        self.send_key_combo(&COPY_KEYS)?;
         self.wait_for_clipboard(looks_like_equipment_text)
     }
 
@@ -384,8 +384,7 @@ impl Win32Game {
         self.move_to(point)?;
         self.require_foreground()?;
         self.clear_clipboard()?;
-        let copy = self.hotkeys.copy.keys().to_vec();
-        self.send_key_combo(&copy)?;
+        self.send_key_combo(&COPY_KEYS)?;
         let deadline = Instant::now() + CLIPBOARD_TIMEOUT;
         while Instant::now() < deadline {
             if self.emergency_stop() {

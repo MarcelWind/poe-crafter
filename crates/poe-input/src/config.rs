@@ -115,7 +115,6 @@ fn key_down(vk: i32) -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HotkeyConfig {
     #[serde(default = "default_start")]
     pub start: String,
@@ -123,8 +122,6 @@ pub struct HotkeyConfig {
     pub stop: String,
     #[serde(default = "default_calibrate")]
     pub calibrate: String,
-    #[serde(default = "default_copy")]
-    pub copy: String,
 }
 
 impl Default for HotkeyConfig {
@@ -133,7 +130,6 @@ impl Default for HotkeyConfig {
             start: default_start(),
             stop: default_stop(),
             calibrate: default_calibrate(),
-            copy: default_copy(),
         }
     }
 }
@@ -144,7 +140,6 @@ impl HotkeyConfig {
             start: self.parse_one("start", &self.start)?,
             stop: self.parse_one("stop", &self.stop)?,
             calibrate: self.parse_one("calibrate", &self.calibrate)?,
-            copy: self.parse_one("copy", &self.copy)?,
         })
     }
 
@@ -168,16 +163,11 @@ fn default_calibrate() -> String {
     "F8".to_string()
 }
 
-fn default_copy() -> String {
-    "Ctrl+C".to_string()
-}
-
 #[derive(Debug, Clone)]
 pub struct ParsedHotkeys {
     pub start: Shortcut,
     pub stop: Shortcut,
     pub calibrate: Shortcut,
-    pub copy: Shortcut,
 }
 
 impl Default for ParsedHotkeys {
@@ -296,7 +286,6 @@ mod tests {
         assert_eq!(decoded.hotkeys.start, "F9");
         assert_eq!(decoded.hotkeys.stop, "F12");
         assert_eq!(decoded.hotkeys.calibrate, "F8");
-        assert_eq!(decoded.hotkeys.copy, "Ctrl+C");
         assert!(decoded.update.check_on_startup);
         assert!(!decoded.menu_horizontal);
     }
@@ -311,5 +300,20 @@ mod tests {
             ..AppConfig::default()
         };
         assert!(config.hotkeys.parse().is_err());
+    }
+
+    #[test]
+    fn ignores_legacy_copy_hotkey() {
+        let config: AppConfig = toml::from_str(
+            r#"
+[hotkeys]
+start = "F9"
+stop = "F12"
+calibrate = "F8"
+copy = "Ctrl+C"
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.hotkeys.start, "F9");
     }
 }

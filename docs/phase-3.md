@@ -107,9 +107,8 @@ the run. Tab sources must be mapped to a `(tab, column, row)` grid cell in the
 UI Calibrate tab.
 
 Enable Advanced Mod Descriptions in the game options. Item and currency reads
-both use the configured copy shortcut (`Ctrl+C` by default); with Advanced Mod
-Descriptions enabled, item copies include the affix headers, tiers, and roll
-ranges.
+use the game's built-in `Ctrl+C` copy; with Advanced Mod Descriptions enabled,
+item copies include the affix headers, tiers, and roll ranges.
 
 ## Hotkeys
 
@@ -121,12 +120,12 @@ supplied to CLI commands with `--config`:
 start = "F9"
 stop = "F12"
 calibrate = "F8"
-copy = "Ctrl+C"
 ```
 
 Defaults are used when the file is absent. Start is a UI-only global shortcut;
-stop, calibrate, and copy apply to both CLI and UI sessions. A missing or
-invalid config aborts before any click.
+stop and calibrate apply to both CLI and UI sessions. Item and currency text is
+read with the game's built-in `Ctrl+C` copy. A missing or invalid config aborts
+before any click.
 
 ## Commands
 

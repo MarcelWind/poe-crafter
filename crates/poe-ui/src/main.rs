@@ -2231,7 +2231,7 @@ impl PoEApp {
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Settings");
-        ui.label("Global keyboard shortcuts. Use names such as F9, F12, Ctrl+C, or Shift+F8.");
+        ui.label("Global keyboard shortcuts. Use names such as F9, F12, or Shift+F8.");
 
         let mut hotkeys_changed = false;
         hotkeys_changed |= hotkey_row(
@@ -2250,12 +2250,6 @@ impl PoEApp {
             ui,
             "Calibrate",
             &mut self.config.hotkeys.calibrate,
-            "requires game focus",
-        );
-        hotkeys_changed |= hotkey_row(
-            ui,
-            "Copy item/currency",
-            &mut self.config.hotkeys.copy,
             "requires game focus",
         );
         if ui.button("Defaults").clicked() {

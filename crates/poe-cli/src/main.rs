@@ -1075,8 +1075,8 @@ fn craft_doctor(calibration_arg: Option<&Path>, config_path: &Path) -> Result<()
         Err(error) => println!("Clipboard: {error}"),
     }
     println!(
-        "Hotkeys: start {}, stop {}, calibrate {}, copy {}",
-        config.hotkeys.start, config.hotkeys.stop, config.hotkeys.calibrate, config.hotkeys.copy
+        "Hotkeys: start {}, stop {}, calibrate {}",
+        config.hotkeys.start, config.hotkeys.stop, config.hotkeys.calibrate
     );
     game.apply_hotkeys(hotkeys);
     if path.exists() {

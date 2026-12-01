@@ -56,14 +56,15 @@ Copy `config.example.toml` to `config.toml` or use the UI Settings tab. Defaults
 start = "F9"
 stop = "F12"
 calibrate = "F8"
-copy = "Ctrl+C"
 ```
 
 - **Start** starts the current UI run. It is global while `poe-ui` is running,
   so it works while Path of Exile is focused.
 - **Stop** cancels a CLI or UI session and releases held Shift.
 - **Calibrate** captures a point while Calibrate/`craft calibrate` is waiting.
-- **Copy** is sent to read the item and currency stacks.
+
+Item and currency text is read with the game's built-in `Ctrl+C` copy, so it is
+not configurable.
 
 Shortcut names support letters, digits, `F1`-`F24`, modifiers (`Ctrl`, `Alt`,
 `Shift`, `Win`), and common keys such as `Space`, `Enter`, `Escape`, arrows, and
