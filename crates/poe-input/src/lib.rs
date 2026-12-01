@@ -13,6 +13,7 @@ pub use calibration::{
 };
 pub use config::{
     AppConfig, ConfigError, CostConfig, HotkeyConfig, ParsedHotkeys, Shortcut, UpdateConfig,
+    WindowConfig,
 };
 pub use currency_layout::{
     currency_tab_layout, currency_tab_slots, currency_tab_supported_defaults,

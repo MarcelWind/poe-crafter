@@ -68,6 +68,14 @@ impl Shortcut {
     pub fn is_down(&self) -> bool {
         !self.keys.is_empty() && self.keys.iter().all(|key| key_down(*key))
     }
+
+    fn same_combo(&self, other: &Self) -> bool {
+        let mut left = self.keys.clone();
+        let mut right = other.keys.clone();
+        left.sort_unstable();
+        right.sort_unstable();
+        left == right
+    }
 }
 
 fn key_code(token: &str) -> Result<i32, String> {
@@ -122,6 +130,10 @@ pub struct HotkeyConfig {
     pub stop: String,
     #[serde(default = "default_calibrate")]
     pub calibrate: String,
+    #[serde(default = "default_minimize")]
+    pub minimize: String,
+    #[serde(default = "default_restore")]
+    pub restore: String,
 }
 
 impl Default for HotkeyConfig {
@@ -130,16 +142,26 @@ impl Default for HotkeyConfig {
             start: default_start(),
             stop: default_stop(),
             calibrate: default_calibrate(),
+            minimize: default_minimize(),
+            restore: default_restore(),
         }
     }
 }
 
 impl HotkeyConfig {
     pub fn parse(&self) -> Result<ParsedHotkeys, ConfigError> {
+        let parsed = self.parse_bindings()?;
+        reject_duplicate_bindings(&parsed)?;
+        Ok(parsed)
+    }
+
+    fn parse_bindings(&self) -> Result<ParsedHotkeys, ConfigError> {
         Ok(ParsedHotkeys {
             start: self.parse_one("start", &self.start)?,
             stop: self.parse_one("stop", &self.stop)?,
             calibrate: self.parse_one("calibrate", &self.calibrate)?,
+            minimize: self.parse_one("minimize", &self.minimize)?,
+            restore: self.parse_one("restore", &self.restore)?,
         })
     }
 
@@ -149,6 +171,28 @@ impl HotkeyConfig {
             message,
         })
     }
+}
+
+fn reject_duplicate_bindings(hotkeys: &ParsedHotkeys) -> Result<(), ConfigError> {
+    let bindings = [
+        ("start", &hotkeys.start),
+        ("stop", &hotkeys.stop),
+        ("calibrate", &hotkeys.calibrate),
+        ("minimize", &hotkeys.minimize),
+        ("restore", &hotkeys.restore),
+    ];
+    for (index, (name, shortcut)) in bindings.iter().enumerate() {
+        if let Some((other, _)) = bindings[index + 1..]
+            .iter()
+            .find(|(_, other)| shortcut.same_combo(other))
+        {
+            return Err(ConfigError::InvalidShortcut {
+                name: (*name).to_string(),
+                message: format!("duplicates `{other}`"),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn default_start() -> String {
@@ -163,11 +207,29 @@ fn default_calibrate() -> String {
     "F8".to_string()
 }
 
+fn default_minimize() -> String {
+    "Ctrl+F9".to_string()
+}
+
+fn default_restore() -> String {
+    "Ctrl+F10".to_string()
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedHotkeys {
     pub start: Shortcut,
     pub stop: Shortcut,
     pub calibrate: Shortcut,
+    pub minimize: Shortcut,
+    pub restore: Shortcut,
+}
+
+impl ParsedHotkeys {
+    /// True while a window-control shortcut is held. Craft shortcuts yield to
+    /// these so Ctrl+F9/Ctrl+F10 do not also trigger start/stop.
+    pub fn window_shortcut_active(&self) -> bool {
+        self.minimize.is_down() || self.restore.is_down()
+    }
 }
 
 impl Default for ParsedHotkeys {
@@ -210,12 +272,20 @@ pub struct CostConfig {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WindowConfig {
+    pub always_on_top: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppConfig {
     #[serde(default)]
     pub hotkeys: HotkeyConfig,
     #[serde(default)]
     pub update: UpdateConfig,
+    #[serde(default)]
+    pub window: WindowConfig,
     #[serde(default)]
     pub menu_horizontal: bool,
     #[serde(default)]
@@ -238,7 +308,7 @@ impl AppConfig {
             path: path.display().to_string(),
             source,
         })?;
-        config.hotkeys.parse()?;
+        config.hotkeys.parse_bindings()?;
         Ok(config)
     }
 
@@ -302,11 +372,48 @@ mod tests {
         assert_eq!(decoded.hotkeys.start, "F9");
         assert_eq!(decoded.hotkeys.stop, "F12");
         assert_eq!(decoded.hotkeys.calibrate, "F8");
+        assert_eq!(decoded.hotkeys.minimize, "Ctrl+F9");
+        assert_eq!(decoded.hotkeys.restore, "Ctrl+F10");
+        assert!(!decoded.window.always_on_top);
         assert!(decoded.update.check_on_startup);
         assert!(!decoded.menu_horizontal);
         assert!(!decoded.cost_currency_per_chaos);
         assert!(!decoded.costs.compute_costs);
         assert_eq!(decoded.costs.alt, 0.0);
+    }
+
+    #[test]
+    fn rejects_duplicate_hotkey_combinations() {
+        let config = HotkeyConfig {
+            start: "F9+Ctrl".to_string(),
+            ..HotkeyConfig::default()
+        };
+        assert!(config.parse().is_err());
+    }
+
+    #[test]
+    fn load_keeps_duplicate_hotkeys_for_user_to_fix() {
+        let path = std::env::temp_dir().join(format!(
+            "poe-config-duplicate-hotkeys-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            r#"
+[hotkeys]
+start = "Ctrl+F9"
+stop = "F12"
+calibrate = "F8"
+minimize = "Ctrl+F9"
+restore = "Ctrl+F10"
+"#,
+        )
+        .unwrap();
+        let config = AppConfig::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(config.hotkeys.start, "Ctrl+F9");
+        assert_eq!(config.hotkeys.minimize, "Ctrl+F9");
+        assert!(config.hotkeys.parse().is_err());
     }
 
     #[test]

@@ -225,7 +225,7 @@ impl Win32Game {
     }
 
     pub fn emergency_stop(&self) -> bool {
-        self.hotkeys.stop.is_down()
+        self.hotkeys.stop.is_down() && !self.hotkeys.window_shortcut_active()
     }
 
     /// Sample one client-area pixel from the composed desktop. Sampling the

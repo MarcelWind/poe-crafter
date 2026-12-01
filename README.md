@@ -56,12 +56,26 @@ Copy `config.example.toml` to `config.toml` or use the UI Settings tab. Defaults
 start = "F9"
 stop = "F12"
 calibrate = "F8"
+minimize = "Ctrl+F9"
+restore = "Ctrl+F10"
+
+[window]
+always_on_top = false
 ```
 
 - **Start** starts the current UI run. It is global while `poe-ui` is running,
   so it works while Path of Exile is focused.
 - **Stop** cancels a CLI or UI session and releases held Shift.
 - **Calibrate** captures a point while Calibrate/`craft calibrate` is waiting.
+- **Minimize** hides the UI window. **Restore** shows and focuses it. Both are
+  global, so they work while the UI is hidden and Path of Exile is focused.
+- Window hotkeys take priority over start/stop. While minimize or restore is
+  held, start and stop are suppressed. Duplicate key combinations are rejected.
+
+The UI has no normal taskbar button. Use the notification-area tray icon to
+show or hide the window, or its right-click menu to show, hide, or exit.
+Closing with the title-bar X exits the process. `always_on_top` keeps the UI
+above other windows and can also be changed in Settings.
 
 Item and currency text is read with the game's built-in `Ctrl+C` copy, so it is
 not configurable.

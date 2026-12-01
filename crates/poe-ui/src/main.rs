@@ -19,8 +19,17 @@ use poe_data::{load_cache, BaseItem, PobData};
 use poe_input::{
     currency_tab_slots, currency_tab_supported_defaults, global_cursor_position, resolve_relative,
     AppConfig, Calibration, CapturedImage, CostConfig, CurrencyLayout, GridConfig, ImageGuard,
-    ItemConfig, ItemSource, NormPoint, NormRect, Shortcut, TabConfig, TabLayout, Win32Game,
-    Win32GameIo,
+    ItemConfig, ItemSource, NormPoint, NormRect, TabConfig, TabLayout, Win32Game, Win32GameIo,
+};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use winapi::shared::windef::HWND;
+use winapi::um::winuser::{
+    GetWindowLongPtrW, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 
 const DISPLAY_TEXTURE_MAX_SIDE: u32 = 2048;
@@ -47,7 +56,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1080.0, 720.0])
-            .with_min_inner_size([860.0, 560.0]),
+            .with_min_inner_size([860.0, 560.0])
+            .with_taskbar(false),
         ..Default::default()
     };
     eframe::run_native(
@@ -55,6 +65,140 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(PoEApp::new(cc)))),
     )
+}
+
+fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    let handle = cc.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+fn keep_off_taskbar(hwnd: Option<isize>) {
+    let Some(hwnd) = hwnd else {
+        return;
+    };
+    let hwnd = hwnd as HWND;
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let desired = (style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+        if desired != style {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired as isize);
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+fn window_hidden_or_minimized(hwnd: isize) -> bool {
+    let hwnd = hwnd as HWND;
+    unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 }
+}
+
+fn hide_main_window(hwnd: Option<isize>, ctx: &egui::Context) {
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            ShowWindow(hwnd as HWND, SW_HIDE);
+        }
+    } else {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+}
+
+fn show_main_window(hwnd: Option<isize>, ctx: &egui::Context) {
+    if let Some(hwnd) = hwnd {
+        keep_off_taskbar(Some(hwnd));
+        let hwnd = hwnd as HWND;
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            SetForegroundWindow(hwnd);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    } else {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+}
+
+fn exit_main_window(hwnd: Option<isize>, ctx: &egui::Context) {
+    if let Some(hwnd) = hwnd {
+        unsafe {
+            PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+        }
+    } else {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+}
+
+fn setup_tray(ctx: &egui::Context, hwnd: Option<isize>) -> Result<TrayState, String> {
+    let icon_data = eframe::icon_data::from_png_bytes(include_bytes!("../assets/poe-crafter.png"))
+        .map_err(|error| format!("loading tray icon PNG: {error}"))?;
+    let icon = tray_icon::Icon::from_rgba(icon_data.rgba, icon_data.width, icon_data.height)
+        .map_err(|error| format!("creating tray icon: {error}"))?;
+
+    let menu = Menu::new();
+    let show = MenuItem::new("Show", true, None);
+    let hide = MenuItem::new("Hide", true, None);
+    let separator = PredefinedMenuItem::separator();
+    let quit = MenuItem::new("Exit", true, None);
+    menu.append_items(&[&show, &hide, &separator, &quit])
+        .map_err(|error| format!("building tray menu: {error}"))?;
+
+    let tray = TrayIconBuilder::new()
+        .with_tooltip("PoE Crafter")
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_icon(icon)
+        .build()
+        .map_err(|error| format!("building tray icon: {error}"))?;
+
+    let show_id = show.id().clone();
+    let hide_id = hide.id().clone();
+    let quit_id = quit.id().clone();
+
+    let menu_ctx = ctx.clone();
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+        if event.id == show_id {
+            show_main_window(hwnd, &menu_ctx);
+        } else if event.id == hide_id {
+            hide_main_window(hwnd, &menu_ctx);
+        } else if event.id == quit_id {
+            exit_main_window(hwnd, &menu_ctx);
+        }
+    })));
+
+    let tray_ctx = ctx.clone();
+    TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+        {
+            if hwnd.map(window_hidden_or_minimized).unwrap_or(true) {
+                show_main_window(hwnd, &tray_ctx);
+            } else {
+                hide_main_window(hwnd, &tray_ctx);
+            }
+        }
+    }));
+
+    Ok(TrayState { _icon: tray })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,8 +294,14 @@ impl Default for VisionState {
     }
 }
 
+struct TrayState {
+    _icon: TrayIcon,
+}
+
 struct PoEApp {
     tab: Tab,
+    hwnd: Option<isize>,
+    tray: Option<TrayState>,
     cache_path: String,
     calibration_path: String,
     delays_path: String,
@@ -205,6 +355,8 @@ impl PoEApp {
         let (sender, receiver) = channel();
         let mut app = Self {
             tab: Tab::Plan,
+            hwnd: window_handle(cc),
+            tray: None,
             cache_path: "target/poe-data.msgpack".to_string(),
             calibration_path: Calibration::default_path().display().to_string(),
             delays_path: "delays.toml".to_string(),
@@ -254,7 +406,13 @@ impl PoEApp {
         app.reload_calibration();
         app.reload_config();
         app.reload_delays();
-        app.restart_start_monitor();
+        keep_off_taskbar(app.hwnd);
+        app.apply_window_level();
+        match setup_tray(&app.ctx, app.hwnd) {
+            Ok(tray) => app.tray = Some(tray),
+            Err(error) => app.status = format!("Tray icon unavailable: {error}"),
+        }
+        app.restart_hotkey_monitor();
         if app.config.update.check_on_startup {
             app.start_update_check();
         } else if !poe_data::cache_is_current(&app.cache()) {
@@ -342,6 +500,16 @@ impl PoEApp {
         }
     }
 
+    fn apply_window_level(&self) {
+        let level = if self.config.window.always_on_top {
+            egui::WindowLevel::AlwaysOnTop
+        } else {
+            egui::WindowLevel::Normal
+        };
+        self.ctx
+            .send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+    }
+
     fn reload_delays(&mut self) {
         let path = self.delays_path();
         match DelaySettings::load_or_default(&path) {
@@ -361,17 +529,17 @@ impl PoEApp {
         }
     }
 
-    fn restart_start_monitor(&mut self) {
+    fn restart_hotkey_monitor(&mut self) {
         if let Some(cancel) = self.start_cancel.take() {
             cancel.store(true, Ordering::Relaxed);
         }
         if let Some(worker) = self.start_worker.take() {
             let _ = worker.join();
         }
-        let shortcut: Shortcut = match self.config.hotkeys.parse() {
-            Ok(hotkeys) => hotkeys.start,
+        let hotkeys = match self.config.hotkeys.parse() {
+            Ok(hotkeys) => hotkeys,
             Err(error) => {
-                self.status = format!("Start hotkey disabled: {error}");
+                self.status = format!("Global hotkeys disabled: {error}");
                 return;
             }
         };
@@ -379,17 +547,32 @@ impl PoEApp {
         let worker_cancel = cancel.clone();
         let sender = self.sender.clone();
         let ctx = self.ctx.clone();
+        let hwnd = self.hwnd;
         self.start_cancel = Some(cancel);
         self.start_worker = Some(thread::spawn(move || {
-            let mut was_down = false;
+            let mut start_was_down = false;
+            let mut minimize_was_down = false;
+            let mut restore_was_down = false;
             while !worker_cancel.load(Ordering::Relaxed) {
-                let down = shortcut.is_down();
-                if down && !was_down {
+                let start_down = hotkeys.start.is_down();
+                let minimize_down = hotkeys.minimize.is_down();
+                let restore_down = hotkeys.restore.is_down();
+
+                if restore_down && !restore_was_down {
+                    show_main_window(hwnd, &ctx);
+                }
+                if minimize_down && !minimize_was_down && !restore_down {
+                    hide_main_window(hwnd, &ctx);
+                }
+                if start_down && !start_was_down && !minimize_down && !restore_down {
                     let point = global_cursor_position().ok();
                     let _ = sender.send(WorkerMessage::StartRequested { point });
                     ctx.request_repaint();
                 }
-                was_down = down;
+
+                start_was_down = start_down;
+                minimize_was_down = minimize_down;
+                restore_was_down = restore_down;
                 thread::sleep(Duration::from_millis(50));
             }
         }));
@@ -2189,6 +2372,7 @@ fn menu_info_ui(ui: &mut egui::Ui, stop: &str, panel_guard: Option<bool>) {
 
 impl eframe::App for PoEApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        keep_off_taskbar(self.hwnd);
         self.handle_messages();
 
         let horizontal_menu = self.config.menu_horizontal;
@@ -2456,35 +2640,69 @@ impl PoEApp {
         ui.label("Global keyboard shortcuts. Use names such as F9, F12, or Shift+F8.");
 
         let mut hotkeys_changed = false;
-        hotkeys_changed |= hotkey_row(
-            ui,
-            "Start",
-            &mut self.config.hotkeys.start,
-            "works while the UI is in the background",
-        );
-        hotkeys_changed |= hotkey_row(
-            ui,
-            "Stop",
-            &mut self.config.hotkeys.stop,
-            "requires game focus",
-        );
-        hotkeys_changed |= hotkey_row(
-            ui,
-            "Calibrate",
-            &mut self.config.hotkeys.calibrate,
-            "requires game focus",
-        );
+        egui::Grid::new("hotkey-settings")
+            .num_columns(3)
+            .spacing([12.0, 6.0])
+            .striped(true)
+            .show(ui, |ui| {
+                ui.strong("Action");
+                centered_grid_heading(ui, "Shortcut");
+                ui.strong("Notes");
+                ui.end_row();
+
+                hotkeys_changed |= hotkey_row(
+                    ui,
+                    "Start",
+                    &mut self.config.hotkeys.start,
+                    "works while the UI is in the background",
+                );
+                hotkeys_changed |= hotkey_row(
+                    ui,
+                    "Stop",
+                    &mut self.config.hotkeys.stop,
+                    "requires game focus",
+                );
+                hotkeys_changed |= hotkey_row(
+                    ui,
+                    "Calibrate",
+                    &mut self.config.hotkeys.calibrate,
+                    "requires game focus",
+                );
+                hotkeys_changed |= hotkey_row(
+                    ui,
+                    "Minimize",
+                    &mut self.config.hotkeys.minimize,
+                    "hides the window; works while the UI is in the background",
+                );
+                hotkeys_changed |= hotkey_row(
+                    ui,
+                    "Restore",
+                    &mut self.config.hotkeys.restore,
+                    "shows and focuses the window; works while hidden",
+                );
+            });
         if ui.button("Defaults").clicked() {
             self.config.hotkeys = Default::default();
             hotkeys_changed = true;
         }
         if hotkeys_changed {
             self.save_config();
-            self.restart_start_monitor();
+            self.restart_hotkey_monitor();
         }
         if let Err(error) = self.config.hotkeys.parse() {
             ui.colored_label(egui::Color32::RED, error.to_string());
         }
+
+        ui.separator();
+        ui.label("Window");
+        if ui
+            .checkbox(&mut self.config.window.always_on_top, "Always on top")
+            .changed()
+        {
+            self.save_config();
+            self.apply_window_level();
+        }
+        ui.small("The taskbar entry is hidden. Use the tray icon or the minimize/restore hotkeys.");
 
         ui.separator();
         ui.horizontal(|ui| {
@@ -2671,6 +2889,9 @@ impl PoEApp {
 
 impl Drop for PoEApp {
     fn drop(&mut self) {
+        TrayIconEvent::set_event_handler::<fn(TrayIconEvent)>(None);
+        MenuEvent::set_event_handler(None);
+        self.tray = None;
         if let Some(cancel) = &self.cancel {
             cancel.store(true, Ordering::Relaxed);
         }
@@ -2692,23 +2913,29 @@ enum PathKind {
     SaveFile,
 }
 
+fn centered_grid_heading(ui: &mut egui::Ui, text: &str) {
+    ui.with_layout(
+        egui::Layout::centered_and_justified(egui::Direction::TopDown),
+        |ui| {
+            ui.strong(text);
+        },
+    );
+}
+
 fn hotkey_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> bool {
-    let mut changed = false;
-    egui::Grid::new(label)
-        .num_columns(3)
-        .spacing([8.0, 4.0])
-        .show(ui, |ui| {
-            ui.label(label);
-            changed = ui
-                .add(
-                    egui::TextEdit::singleline(value)
-                        .desired_width(160.0)
-                        .font(egui::TextStyle::Monospace),
-                )
-                .changed();
-            ui.small(hint);
-            ui.end_row();
-        });
+    ui.label(label);
+    let row_height = ui.spacing().interact_size.y;
+    let changed = ui
+        .add_sized(
+            [120.0, row_height],
+            egui::TextEdit::singleline(value)
+                .desired_width(120.0)
+                .horizontal_align(egui::Align::Center)
+                .font(egui::TextStyle::Monospace),
+        )
+        .changed();
+    ui.small(hint);
+    ui.end_row();
     changed
 }
 
@@ -5023,6 +5250,15 @@ fn format_report(report: &SessionReport) -> String {
 mod tests {
     use super::*;
     use poe_data::{ClusterJewel, ClusterSkill};
+
+    #[test]
+    fn tray_icon_asset_decodes() {
+        let data = eframe::icon_data::from_png_bytes(include_bytes!("../assets/poe-crafter.png"))
+            .expect("tray icon must be a supported PNG");
+        assert!(data.width > 0 && data.height > 0);
+        tray_icon::Icon::from_rgba(data.rgba, data.width, data.height)
+            .expect("tray icon RGBA must be valid");
+    }
 
     fn base(name: &str, item_class: &str, sub_type: Option<&str>, tags: &[&str]) -> BaseItem {
         BaseItem {
