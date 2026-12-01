@@ -435,7 +435,12 @@ impl StepRunner {
                 return NextAction::Stop;
             }
             if self.pending_reset {
-                if state.rarity == CraftRarity::Normal {
+                let can_start = state.rarity == CraftRarity::Normal
+                    || plan
+                        .steps
+                        .first()
+                        .is_some_and(|step| step.action.input_allowed(state.rarity));
+                if can_start {
                     self.pending_reset = false;
                     self.current_step = 0;
                     self.attempts_in_step = 0;
@@ -1715,6 +1720,35 @@ mod tests {
         });
         runner.after_action(&build, &magic, true);
         assert!(runner.finished);
+    }
+
+    #[test]
+    fn alt_restart_reuses_magic_item_without_scour() {
+        let mut build = build_plan();
+        build.steps[0].max_attempts = Some(1);
+        let mut runner = StepRunner::new();
+        let magic = ItemState::new(CraftRarity::Magic, Some(86));
+        let transition = runner.after_action(&build, &magic, true);
+        assert_eq!(transition, StepTransition::Stayed);
+        assert_eq!(runner.next_action(&build, &magic), NextAction::Alt);
+    }
+
+    #[test]
+    fn rare_starting_step_reuses_rare_item_without_scour() {
+        let mut build = build_plan();
+        build.steps[0].action = StepAction::Chaos;
+        build.steps[0].max_attempts = Some(1);
+        let mut runner = StepRunner::new();
+        let rare = ItemState::new(CraftRarity::Rare, Some(86));
+        let transition = runner.after_action(&build, &rare, true);
+        assert_eq!(transition, StepTransition::Stayed);
+        assert_eq!(runner.next_action(&build, &rare), NextAction::Chaos);
+    }
+
+    #[test]
+    fn alt_restart_does_not_scour_magic_items() {
+        let report = simulate_build(&data(), build_plan(), 100, 7, None, None).unwrap();
+        assert!(!report.mean_currency.contains_key("scour"));
     }
 
     #[test]
