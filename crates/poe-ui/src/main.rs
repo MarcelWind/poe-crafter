@@ -19,7 +19,6 @@ use poe_input::{
     currency_tab_slots, currency_tab_supported_defaults, global_cursor_position, resolve_relative,
     AppConfig, Calibration, CapturedImage, CurrencyLayout, GridConfig, ImageGuard, ItemConfig,
     ItemSource, NormPoint, NormRect, Shortcut, TabConfig, TabLayout, Win32Game, Win32GameIo,
-    TARGET_PANEL,
 };
 
 const DISPLAY_TEXTURE_MAX_SIDE: u32 = 2048;
@@ -63,11 +62,9 @@ enum Tab {
     Inspect,
     Calibrate,
     Settings,
-    Doctor,
 }
 
 enum WorkerMessage {
-    Doctor(Result<String, String>),
     DataProgress(poe_data::DataProgress),
     DataReady(Result<String, String>),
     Inspected(Result<String, String>),
@@ -163,7 +160,6 @@ struct PoEApp {
     item_path: String,
     item_text: String,
     calibration: Option<Calibration>,
-    doctor_output: String,
     inspect_output: String,
     plan_output: String,
     run_output: String,
@@ -213,7 +209,6 @@ impl PoEApp {
             item_path: String::new(),
             item_text: String::new(),
             calibration: None,
-            doctor_output: String::new(),
             inspect_output: String::new(),
             plan_output: String::new(),
             run_output: String::new(),
@@ -413,10 +408,6 @@ impl PoEApp {
     fn handle_messages(&mut self) {
         while let Ok(message) = self.receiver.try_recv() {
             match message {
-                WorkerMessage::Doctor(result) => {
-                    self.busy = false;
-                    self.doctor_output = result.unwrap_or_else(|error| error);
-                }
                 WorkerMessage::DataProgress(progress) => {
                     self.status = format!(
                         "Data {}/{}: {}{}",
@@ -431,11 +422,9 @@ impl PoEApp {
                     match result {
                         Ok(message) => {
                             self.status = message.clone();
-                            self.doctor_output = message;
                         }
                         Err(error) => {
                             self.status = format!("Data setup failed: {error}");
-                            self.doctor_output = error;
                         }
                     }
                 }
@@ -641,19 +630,6 @@ impl PoEApp {
                 return;
             }
             std::process::exit(0);
-        });
-    }
-
-    fn start_doctor(&mut self) {
-        self.busy = true;
-        self.status = "Checking game...".to_string();
-        let sender = self.sender.clone();
-        let cache = self.cache();
-        let calibration = self.calibration_path();
-        let config = self.config_path();
-        thread::spawn(move || {
-            let result = doctor_report(&cache, &calibration, &config);
-            let _ = sender.send(WorkerMessage::Doctor(result));
         });
     }
 
@@ -2057,48 +2033,76 @@ impl PoEApp {
     }
 }
 
+fn tab_menu_ui(ui: &mut egui::Ui, tab: &mut Tab) {
+    ui.selectable_value(tab, Tab::Plan, "Plan");
+    ui.selectable_value(tab, Tab::Simulate, "Simulate");
+    ui.selectable_value(tab, Tab::Run, "Run");
+    ui.selectable_value(tab, Tab::Inspect, "Inspect");
+    ui.selectable_value(tab, Tab::Calibrate, "Calibrate");
+    ui.selectable_value(tab, Tab::Settings, "Settings");
+}
+
+fn menu_info_ui(ui: &mut egui::Ui, stop: &str, panel_guard: Option<bool>) {
+    ui.small(format!("Emergency stop: {stop}"));
+    if let Some(panel_guard) = panel_guard {
+        ui.small(if panel_guard {
+            "Panel guard: on"
+        } else {
+            "Panel guard: off"
+        });
+    }
+}
+
 impl eframe::App for PoEApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_messages();
+
+        let horizontal_menu = self.config.menu_horizontal;
+        let panel_guard = self
+            .calibration
+            .as_ref()
+            .map(|calibration| calibration.panel.is_some());
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading("PoE Crafter");
-                ui.separator();
+                if horizontal_menu {
+                    ui.separator();
+                    tab_menu_ui(ui, &mut self.tab);
+                }
+            });
+            if horizontal_menu {
+                ui.horizontal(|ui| {
+                    menu_info_ui(ui, &self.config.hotkeys.stop, panel_guard);
+                });
+            }
+            ui.add_space(4.0);
+        });
+
+        egui::TopBottomPanel::bottom("footer").show(ctx, |ui| {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
                 ui.label(&self.status);
                 if self.running || self.busy || self.update_busy {
                     ui.spinner();
                 }
             });
-            ui.add_space(4.0);
+            ui.add_space(2.0);
         });
 
-        egui::SidePanel::left("nav")
-            .default_width(150.0)
-            .show(ctx, |ui| {
-                ui.add_space(8.0);
-                ui.selectable_value(&mut self.tab, Tab::Plan, "Plan");
-                ui.selectable_value(&mut self.tab, Tab::Simulate, "Simulate");
-                ui.selectable_value(&mut self.tab, Tab::Run, "Run");
-                ui.selectable_value(&mut self.tab, Tab::Inspect, "Inspect");
-                ui.selectable_value(&mut self.tab, Tab::Calibrate, "Calibrate");
-                ui.selectable_value(&mut self.tab, Tab::Settings, "Settings");
-                ui.selectable_value(&mut self.tab, Tab::Doctor, "Doctor");
-                ui.separator();
-                ui.small(format!("Emergency stop: {}", self.config.hotkeys.stop));
-                if let Some(calibration) = &self.calibration {
+        if !horizontal_menu {
+            egui::SidePanel::left("nav")
+                .default_width(150.0)
+                .show(ctx, |ui| {
+                    ui.add_space(8.0);
+                    tab_menu_ui(ui, &mut self.tab);
                     ui.separator();
-                    ui.small(if calibration.panel.is_some() {
-                        "Panel guard: on"
-                    } else {
-                        "Panel guard: off"
-                    });
-                }
-            });
+                    menu_info_ui(ui, &self.config.hotkeys.stop, panel_guard);
+                });
+        }
 
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
-            Tab::Doctor => self.doctor_tab(ui),
             Tab::Calibrate => self.calibrate_tab(ui),
             Tab::Inspect => self.inspect_tab(ui),
             Tab::Plan => self.plan_tab(ui),
@@ -2112,68 +2116,6 @@ impl eframe::App for PoEApp {
 }
 
 impl PoEApp {
-    fn doctor_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Doctor");
-        ui.label("Checks the game window, data cache, calibration, and clipboard.");
-        ui.horizontal(|ui| {
-            if ui.button("Refresh").clicked() {
-                self.start_doctor();
-            }
-            if ui
-                .add_enabled(
-                    !self.busy && !self.update_busy && !poe_data::cache_is_current(&self.cache()),
-                    egui::Button::new("Download data"),
-                )
-                .clicked()
-            {
-                self.start_data_setup();
-            }
-            if ui
-                .add_enabled(
-                    !self.update_busy && !self.busy && !self.running,
-                    egui::Button::new("Check for updates"),
-                )
-                .clicked()
-            {
-                self.start_update_check();
-            }
-            if ui.button("Reload calibration").clicked() {
-                self.reload_calibration();
-            }
-        });
-        ui.separator();
-        path_row(
-            ui,
-            "Data cache",
-            &mut self.cache_path,
-            PathKind::File,
-            "target",
-        );
-        path_row(
-            ui,
-            "Calibration",
-            &mut self.calibration_path,
-            PathKind::File,
-            ".",
-        );
-        ui.separator();
-        ui.label(format!(
-            "Hotkeys: start {} | stop {} | calibrate {} | copy {}",
-            self.config.hotkeys.start,
-            self.config.hotkeys.stop,
-            self.config.hotkeys.calibrate,
-            self.config.hotkeys.copy
-        ));
-        ui.separator();
-        if let Some(calibration) = &self.calibration {
-            ui.label(calibration_summary(calibration));
-        } else {
-            ui.label("No calibration loaded.");
-        }
-        ui.separator();
-        output(ui, &self.doctor_output);
-    }
-
     fn calibrate_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_top(|ui| {
             let total_width = ui.available_width();
@@ -2326,6 +2268,21 @@ impl PoEApp {
         if let Err(error) = self.config.hotkeys.parse() {
             ui.colored_label(egui::Color32::RED, error.to_string());
         }
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Menu:");
+            ui.label("Vertical");
+            let changed = ui
+                .add(egui::Checkbox::without_text(
+                    &mut self.config.menu_horizontal,
+                ))
+                .changed();
+            ui.label("Horizontal");
+            if changed {
+                self.save_config();
+            }
+        });
 
         ui.separator();
         ui.label("Random craft timings");
@@ -2770,89 +2727,6 @@ fn default_item_name(key: &str) -> &'static str {
     }
 }
 
-fn calibration_summary(calibration: &Calibration) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("Game title: {}\n", calibration.game_title));
-    for target in Calibration::all_targets() {
-        match calibration.point(target) {
-            Some(point) => {
-                out.push_str(&format!("{target:<10} ({:.4}, {:.4})\n", point.x, point.y))
-            }
-            None => out.push_str(&format!("{target:<10} missing\n")),
-        }
-    }
-    match &calibration.guard {
-        Some(guard) => out.push_str(&format!(
-            "guard      image {} threshold {:.2}\n",
-            guard.reference.display(),
-            guard.threshold
-        )),
-        None => match calibration.panel {
-            Some(panel) => out.push_str(&format!(
-                "{TARGET_PANEL:<10} legacy pixel ({:.4}, {:.4}) {:?} +/- {}\n",
-                panel.point.x, panel.point.y, panel.color, panel.tolerance
-            )),
-            None => out.push_str(&format!("{TARGET_PANEL:<10} missing (optional)\n")),
-        },
-    }
-    out.push_str(&format!(
-        "strips     horizontal {}, vertical {}\n",
-        if calibration.strips.horizontal.is_some() {
-            "on"
-        } else {
-            "off"
-        },
-        if calibration.strips.vertical.is_some() {
-            "on"
-        } else {
-            "off"
-        }
-    ));
-    for tab in &calibration.tabs {
-        out.push_str(&format!(
-            "tab {:<3}    {} {}x{} grid\n",
-            tab.index,
-            if tab.name.is_empty() {
-                &tab.kind
-            } else {
-                &tab.name
-            },
-            tab.content.columns,
-            tab.content.rows
-        ));
-    }
-    for (key, item) in &calibration.items {
-        match &item.source {
-            ItemSource::Inventory { x, y } => out.push_str(&format!(
-                "item {key:<6} {} inventory ({x:.3}, {y:.3})\n",
-                item.display_name
-            )),
-            ItemSource::Tab { tab, column, row } => out.push_str(&format!(
-                "item {key:<6} {} tab {tab} cell ({column}, {row})\n",
-                item.display_name
-            )),
-            ItemSource::Layout { tab } => out.push_str(&format!(
-                "item {key:<6} {} tab {tab} layout\n",
-                item.display_name
-            )),
-        }
-    }
-    if let Some(layout) = &calibration.currency_layout {
-        out.push_str(&format!(
-            "currency layout: tab {}, {} positions\n",
-            layout
-                .tab
-                .map(|tab| tab.to_string())
-                .unwrap_or_else(|| "none".to_string()),
-            layout.positions.len()
-        ));
-        for (key, point) in &layout.positions {
-            out.push_str(&format!("  {key:<10} ({:.2}, {:.2})\n", point.x, point.y));
-        }
-    }
-    out
-}
-
 fn format_progress(progress: &SessionProgress) -> String {
     match progress.kind {
         ProgressKind::Started => format!(
@@ -2889,83 +2763,6 @@ fn evaluation_summary(evaluation: Option<&poe_craft::GoalEvaluation>) -> String 
         ),
         None => "-".to_string(),
     }
-}
-
-fn doctor_report(cache: &Path, calibration: &Path, config_path: &Path) -> Result<String, String> {
-    let mut out = String::new();
-    match Win32Game::find("Path of Exile") {
-        Ok(game) => match game.window_info() {
-            Ok(info) => out.push_str(&format!(
-                "Window: {}\nClient: {}x{} at {},{} (foreground: {})\n",
-                info.title,
-                info.client_width,
-                info.client_height,
-                info.origin_x,
-                info.origin_y,
-                info.foreground
-            )),
-            Err(error) => out.push_str(&format!("Window: {error}\n")),
-        },
-        Err(error) => out.push_str(&format!("Game: {error}\n")),
-    }
-    match load_cache(cache) {
-        Ok(data) => out.push_str(&format!(
-            "Data: {} mods, {} bases, {} trade stats, {} essences\n",
-            data.mods.len(),
-            data.bases.len(),
-            data.trade_stats.len(),
-            data.essences.len()
-        )),
-        Err(error) => out.push_str(&format!("Data: {error}\n")),
-    }
-    if calibration.exists() {
-        match Calibration::load(calibration) {
-            Ok(calibration) => {
-                out.push_str(&format!(
-                    "Calibration: {}\n",
-                    calibration_summary(&calibration)
-                ));
-                let missing = calibration.missing(Calibration::all_targets());
-                if !missing.is_empty() {
-                    out.push_str(&format!("Missing legacy targets: {}\n", missing.join(", ")));
-                }
-                if let (Some(width), Some(height)) =
-                    (calibration.captured_width, calibration.captured_height)
-                {
-                    if let Ok(game) = Win32Game::find(&calibration.game_title) {
-                        if let Ok(info) = game.window_info() {
-                            if width != info.client_width || height != info.client_height {
-                                out.push_str(&format!(
-                                    "Warning: templates calibrated at {width}x{height}, client is {}x{}.\n",
-                                    info.client_width, info.client_height
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-            Err(error) => out.push_str(&format!("Calibration error: {error}\n")),
-        }
-    } else {
-        out.push_str(&format!(
-            "Calibration: missing ({})\n",
-            calibration.display()
-        ));
-    }
-    match AppConfig::load_or_default(config_path) {
-        Ok(config) => {
-            out.push_str(&format!(
-                "Hotkeys: start {}, stop {}, calibrate {}, copy {}\n",
-                config.hotkeys.start,
-                config.hotkeys.stop,
-                config.hotkeys.calibrate,
-                config.hotkeys.copy
-            ));
-            out.push_str(&format!("Emergency stop: {}\n", config.hotkeys.stop));
-        }
-        Err(error) => out.push_str(&format!("Hotkey config: {error}\n")),
-    }
-    Ok(out)
 }
 
 fn inspect_text(cache: &Path, text: &str) -> Result<String, String> {
@@ -3833,6 +3630,9 @@ impl BuilderState {
                 *plan_path = selected.display().to_string();
                 *plan_file_chosen = true;
                 self.load_from_path(plan_path.as_str());
+                // The name field was rendered before the dialog closed; repaint
+                // so it immediately shows the loaded plan's name.
+                ui.ctx().request_repaint();
             }
         }
     }

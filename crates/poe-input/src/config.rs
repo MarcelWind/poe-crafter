@@ -214,6 +214,8 @@ pub struct AppConfig {
     pub hotkeys: HotkeyConfig,
     #[serde(default)]
     pub update: UpdateConfig,
+    #[serde(default)]
+    pub menu_horizontal: bool,
 }
 
 impl AppConfig {
@@ -296,6 +298,7 @@ mod tests {
         assert_eq!(decoded.hotkeys.calibrate, "F8");
         assert_eq!(decoded.hotkeys.copy, "Ctrl+C");
         assert!(decoded.update.check_on_startup);
+        assert!(!decoded.menu_horizontal);
     }
 
     #[test]

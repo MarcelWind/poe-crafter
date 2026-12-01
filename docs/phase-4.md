@@ -29,14 +29,14 @@ Status: initial implementation. The UI compiles and exercises the same
 
 ## UI tabs
 
-- **Doctor** - game window, data cache, guard/template status, tabs, and window status.
 - **Calibrate** - legacy item/currency points plus a screenshot ROI editor for
   the image guard, tab strips, tab content grids, tab templates, and item
   source mapping.
 - **Inspect** - load or paste item text and resolve affixes.
-- **Plan** - validate a plan and run a bounded simulation.
+- **Plan** - author and save schema 2 plans.
+- **Simulate** - validate and simulate a saved plan.
 - **Run** - dry run or real run, budgets, live events, final report, and Stop.
-- **Settings** - start/stop/calibrate/copy hotkeys, saved to `config.toml`.
+- **Settings** - hotkeys, menu layout, craft timings, and updates, saved automatically.
 
 The real run executes on a worker thread. Progress and completion flow back to
 the UI through a channel; Stop sets the session's cancel flag. The game is
@@ -146,17 +146,17 @@ the two binaries, and starts the UI from the install directory. User config,
 plans, calibration, logs, and data are not touched.
 
 Settings has the startup-check toggle, current version, and a manual check
-button. Doctor also has a manual check button. Debug builds report available
-releases but do not install them unless `POE_CRAFTER_ALLOW_DEBUG_UPDATE=1` is
-set. See `docs/releasing.md` for the release workflow.
+button. Debug builds report available releases but do not install them unless
+`POE_CRAFTER_ALLOW_DEBUG_UPDATE=1` is set. See `docs/releasing.md` for the
+release workflow.
 
 ## Data setup
 
 On startup the UI checks `target/poe-data.msgpack`. If it is missing, a worker
 downloads the pinned files listed in `data/pob-lock.json` to `data/pob`, verifies
-size and SHA-256, imports them, and builds the cache. The Doctor tab shows
-progress and exposes a retry button. The CLI performs the same check before any
-command that needs item or plan data.
+size and SHA-256, imports them, and builds the cache. The UI shows progress and
+exposes a retry button. The CLI performs the same check before any command that
+needs item or plan data.
 
 ## Remaining work
 

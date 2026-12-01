@@ -1,9 +1,9 @@
 # Releasing and auto-updates
 
 The desktop client checks the repository's latest GitHub release on startup and
-can also check from Settings or Doctor. A newer stable release is downloaded,
-verified as a ZIP, staged outside the install directory, and installed by the
-new `poe-ui.exe` in helper mode.
+can also check from Settings. A newer stable release is downloaded, verified as
+a ZIP, staged outside the install directory, and installed by the new
+`poe-ui.exe` in helper mode.
 
 ## Client behavior
 

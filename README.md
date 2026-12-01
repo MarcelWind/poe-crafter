@@ -82,8 +82,8 @@ check_on_startup = true
 downloaded and staged, then a helper waits for the old UI to exit, replaces only
 `poe-ui.exe` and `poe.exe`, and restarts the app. `config.toml`, calibration,
 delays, plans, logs, and the data cache are preserved. Use **Settings > Check
-for updates** or the Doctor button to check manually; disable the startup check
-in Settings with `update.check_on_startup = false`.
+for updates** to check manually; disable the startup check in Settings with
+`update.check_on_startup = false`.
 
 Debug builds check but do not install updates. Set
 `POE_CRAFTER_ALLOW_DEBUG_UPDATE=1` only when testing the updater from a debug

@@ -1,3 +1,5 @@
+menu_horizontal = false
+
 [hotkeys]
 start = "F9"
 stop = "F12"
