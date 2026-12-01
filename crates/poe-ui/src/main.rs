@@ -12,7 +12,7 @@ use eframe::egui;
 use poe_craft::{
     analytic_estimates, is_supported_base, simulate, simulate_build, AugmentMode, BaseSpec,
     BuildOptions, BuildPlan, Costs, Goal, OnFail, PlanFile, PlanStep, Pool, PoolMod, Requirement,
-    Simulator, Slot, StartRarity, StepAction, StepEstimate,
+    Simulator, Slot, StartRarity, StepAction,
 };
 use poe_data::{load_cache, BaseItem, PobData};
 use poe_input::{
@@ -57,8 +57,8 @@ fn main() -> eframe::Result {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
-    Build,
     Plan,
+    Simulate,
     Run,
     Inspect,
     Calibrate,
@@ -73,7 +73,6 @@ enum WorkerMessage {
     Inspected(Result<String, String>),
     PlanValidated(Result<String, String>),
     Simulated(Result<String, String>),
-    BuildSimulated(Result<poe_craft::BuildSimulationReport, String>),
     Preview(Result<String, String>),
     Progress(SessionProgress),
     Session(Box<Result<SessionReport, String>>),
@@ -156,6 +155,7 @@ struct PoEApp {
     calibration_path: String,
     delays_path: String,
     plan_path: String,
+    plan_file_chosen: bool,
     log_dir: String,
     config_path: String,
     config: AppConfig,
@@ -199,11 +199,12 @@ impl PoEApp {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let (sender, receiver) = channel();
         let mut app = Self {
-            tab: Tab::Build,
+            tab: Tab::Plan,
             cache_path: "target/poe-data.msgpack".to_string(),
             calibration_path: Calibration::default_path().display().to_string(),
             delays_path: "delays.toml".to_string(),
             plan_path: "plans/es-boots-alt.toml".to_string(),
+            plan_file_chosen: false,
             log_dir: "logs".to_string(),
             config_path: "config.toml".to_string(),
             config: AppConfig::default(),
@@ -274,6 +275,36 @@ impl PoEApp {
 
     fn config_path(&self) -> PathBuf {
         PathBuf::from(&self.config_path)
+    }
+
+    /// Load the builder data on demand.
+    fn ensure_builder_loaded(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.builder.is_some() {
+            return true;
+        }
+        if !poe_data::cache_is_current(&self.cache()) {
+            ui.colored_label(
+                egui::Color32::YELLOW,
+                "The data cache is missing or outdated. Download it before building a plan.",
+            );
+            if ui.button("Download data").clicked() {
+                self.start_data_setup();
+            }
+            return false;
+        }
+        match load_ui_data(&self.cache()) {
+            Ok(data) => {
+                self.builder = Some(BuilderState::new(Arc::new(data)));
+                true
+            }
+            Err(error) => {
+                ui.colored_label(
+                    egui::Color32::RED,
+                    format!("Cannot load data cache: {error}"),
+                );
+                false
+            }
+        }
     }
 
     fn reload_config(&mut self) {
@@ -397,12 +428,6 @@ impl PoEApp {
                 WorkerMessage::Simulated(result) => {
                     self.busy = false;
                     self.plan_output = result.unwrap_or_else(|error| error);
-                }
-                WorkerMessage::BuildSimulated(result) => {
-                    self.busy = false;
-                    if let Some(builder) = self.builder.as_mut() {
-                        builder.apply_simulation(result);
-                    }
                 }
                 WorkerMessage::Preview(result) => {
                     self.busy = false;
@@ -2031,8 +2056,8 @@ impl eframe::App for PoEApp {
             .default_width(150.0)
             .show(ctx, |ui| {
                 ui.add_space(8.0);
-                ui.selectable_value(&mut self.tab, Tab::Build, "Build");
                 ui.selectable_value(&mut self.tab, Tab::Plan, "Plan");
+                ui.selectable_value(&mut self.tab, Tab::Simulate, "Simulate");
                 ui.selectable_value(&mut self.tab, Tab::Run, "Run");
                 ui.selectable_value(&mut self.tab, Tab::Inspect, "Inspect");
                 ui.selectable_value(&mut self.tab, Tab::Calibrate, "Calibrate");
@@ -2054,8 +2079,8 @@ impl eframe::App for PoEApp {
             Tab::Doctor => self.doctor_tab(ui),
             Tab::Calibrate => self.calibrate_tab(ui),
             Tab::Inspect => self.inspect_tab(ui),
-            Tab::Build => self.build_tab(ui),
             Tab::Plan => self.plan_tab(ui),
+            Tab::Simulate => self.simulate_tab(ui),
             Tab::Run => self.run_tab(ui),
             Tab::Settings => self.settings_tab(ui),
         });
@@ -2184,100 +2209,45 @@ impl PoEApp {
         output(ui, &self.inspect_output);
     }
 
-    fn build_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Build Plan");
-        ui.label(
-            "Author a step-based schema 2 plan. Validate as you edit, simulate probabilities, \
-             then save and use the Plan/Run tabs.",
-        );
-        if self.builder.is_none() {
-            if !poe_data::cache_is_current(&self.cache()) {
-                ui.colored_label(
-                    egui::Color32::YELLOW,
-                    "The data cache is missing or outdated. Download it before building a plan.",
+    fn plan_tab(&mut self, ui: &mut egui::Ui) {
+        let mut plan_path = self.plan_path.clone();
+        let mut plan_file_chosen = self.plan_file_chosen;
+        egui::ScrollArea::vertical()
+            .id_salt("plan_tab_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.heading("Plan");
+                ui.label(
+                    "Author a step-based schema 2 plan, save it, then simulate or run it from the other tabs.",
                 );
-                if ui.button("Download data").clicked() {
-                    self.start_data_setup();
-                }
-                return;
-            }
-            match load_ui_data(&self.cache()) {
-                Ok(data) => {
-                    self.builder = Some(BuilderState::new(Arc::new(data)));
-                }
-                Err(error) => {
-                    ui.colored_label(
-                        egui::Color32::RED,
-                        format!("Cannot load data cache: {error}"),
-                    );
+                if !self.ensure_builder_loaded(ui) {
                     return;
                 }
-            }
-        }
-        path_row(ui, "Plan", &mut self.plan_path, PathKind::File, "plans");
-        let plan_path = self.plan_path.clone();
-        let mut load_plan = false;
-        ui.horizontal(|ui| {
-            if ui.button("Load saved schema 2 plan").clicked() {
-                load_plan = true;
-            }
-            if ui.button("Reload data cache").clicked() {
-                self.builder = None;
-            }
-        });
-        if load_plan {
-            match PlanFile::load(Path::new(&plan_path)) {
-                Ok(PlanFile::Steps(plan)) => {
-                    if let Some(builder) = self.builder.as_mut() {
-                        builder.load_plan(plan);
-                    }
+                if let Some(builder) = self.builder.as_mut() {
+                    builder.ui(ui, &mut plan_path, &mut plan_file_chosen);
                 }
-                Ok(PlanFile::Legacy(_)) => {
-                    self.status =
-                        "Legacy schema 1 plans cannot be edited in the builder.".to_string();
-                }
-                Err(error) => {
-                    self.status = format!("Cannot load plan: {error}");
-                }
-            }
-        }
-        let mut simulate_request = None;
-        if let Some(builder) = self.builder.as_mut() {
-            builder.ui(ui, &plan_path);
-            if builder.simulate_requested {
-                builder.simulate_requested = false;
-                simulate_request = Some((builder.data.clone(), builder.plan.clone()));
-            }
-        }
-        if let Some((data, plan)) = simulate_request {
-            self.busy = true;
-            self.status = "Simulating build plan...".to_string();
-            let sender = self.sender.clone();
-            let ctx = self.ctx.clone();
-            thread::spawn(move || {
-                let result = simulate_build(&data, plan, 1_000, 42, None, None)
-                    .map_err(|error| error.to_string());
-                let _ = sender.send(WorkerMessage::BuildSimulated(result));
-                ctx.request_repaint();
             });
+        if plan_path != self.plan_path {
+            self.plan_path = plan_path;
         }
+        self.plan_file_chosen = plan_file_chosen;
     }
 
-    fn plan_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Plan");
+    fn simulate_tab(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Simulate");
+        if !self.ensure_builder_loaded(ui) {
+            return;
+        }
+        if let Some(builder) = self.builder.as_mut() {
+            builder.simulation_options_ui(ui);
+        }
+        ui.separator();
         path_row(
             ui,
             "Data cache",
             &mut self.cache_path,
             PathKind::File,
             "target",
-        );
-        path_row(
-            ui,
-            "Plan file",
-            &mut self.plan_path,
-            PathKind::File,
-            "plans",
         );
         ui.horizontal(|ui| {
             if ui.button("Validate").clicked() {
@@ -2342,6 +2312,11 @@ impl PoEApp {
             "Start works while the UI is in the background. Keep the game focused when using stop, \
              calibrate, and copy keys so the game receives them.",
         );
+        ui.separator();
+        if ui.button("Reload data cache").clicked() {
+            self.builder = None;
+            self.status = "Data cache will reload the next time the Plan tab is shown.".to_string();
+        }
         ui.separator();
         ui.label(format!("Application version: {CURRENT_VERSION}"));
         ui.checkbox(
@@ -2488,6 +2463,7 @@ impl Drop for PoEApp {
 #[derive(Debug, Clone, Copy)]
 enum PathKind {
     File,
+    SaveFile,
     Directory,
 }
 
@@ -2548,7 +2524,7 @@ fn pick_path(current: &str, kind: PathKind, default_dir: &str) -> Option<PathBuf
     }
     match kind {
         PathKind::Directory => dialog.pick_folder(),
-        PathKind::File => {
+        PathKind::File | PathKind::SaveFile => {
             if let Some(name) = current.file_name().and_then(|name| name.to_str()) {
                 let extension = current
                     .extension()
@@ -2559,7 +2535,11 @@ fn pick_path(current: &str, kind: PathKind, default_dir: &str) -> Option<PathBuf
                 }
                 dialog = dialog.set_file_name(name);
             }
-            dialog.pick_file()
+            if matches!(kind, PathKind::SaveFile) {
+                dialog.save_file()
+            } else {
+                dialog.pick_file()
+            }
         }
     }
 }
@@ -2571,6 +2551,13 @@ fn output(ui: &mut egui::Ui, text: &str) {
         .show(ui, |ui| {
             ui.monospace(text);
         });
+}
+
+/// Output block that grows with its content so an outer scroll area can handle it.
+fn output_block(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.add(egui::Label::new(egui::RichText::new(text).monospace()).wrap());
+    });
 }
 
 fn vision_targets() -> [VisionTarget; 6] {
@@ -3413,11 +3400,8 @@ struct BuilderState {
     mod_weighted: bool,
     active_step: usize,
     pool: Option<Pool>,
-    estimates: Vec<Option<StepEstimate>>,
     output: String,
     base_key: String,
-    simulate_requested: bool,
-    simulating: bool,
 }
 
 impl BuilderState {
@@ -3477,11 +3461,8 @@ impl BuilderState {
             mod_weighted: false,
             active_step: 0,
             pool: None,
-            estimates: Vec::new(),
             output: "Set a base, add steps, and add mods to each step.".to_string(),
             base_key,
-            simulate_requested: false,
-            simulating: false,
         };
         state.rebuild_pool();
         state
@@ -3642,12 +3623,10 @@ impl BuilderState {
     fn rebuild_pool(&mut self) {
         match self.plan.pool(&self.data) {
             Ok(pool) => {
-                self.estimates = analytic_estimates(&self.plan, &pool);
                 self.pool = Some(pool);
             }
             Err(error) => {
                 self.pool = None;
-                self.estimates.clear();
                 self.output = format!("Pool error: {error}");
             }
         }
@@ -3689,59 +3668,6 @@ impl BuilderState {
             Err(error) => {
                 self.output = format!("Invalid plan: {error}");
             }
-        }
-    }
-    fn apply_simulation(&mut self, result: Result<poe_craft::BuildSimulationReport, String>) {
-        self.simulating = false;
-        match result {
-            Ok(report) => {
-                let previous = self.estimates.clone();
-                let mut warnings = String::new();
-                for (index, step) in report.steps.iter().enumerate() {
-                    if let (Some(mc), Some(Some(analytic))) = (step.p_success, previous.get(index))
-                    {
-                        if let Some(analytic) = analytic.p_success {
-                            if (mc - analytic).abs() > 0.02 {
-                                warnings.push_str(&format!(
-                                    "\nWarning: step {} analytic {:.4}% differs from simulation {:.4}%.",
-                                    index + 1,
-                                    analytic * 100.0,
-                                    mc * 100.0
-                                ));
-                            }
-                        }
-                    }
-                }
-                self.estimates = report.steps.iter().cloned().map(Some).collect();
-                self.output = format!(
-                    "Simulation: success {:.2}% | mean attempts {:.2} | mean cost {:.3}\n{}{}",
-                    report.success_rate * 100.0,
-                    report.mean_attempts,
-                    report.mean_cost,
-                    report
-                        .steps
-                        .iter()
-                        .map(|step| {
-                            format!(
-                                "  {}: p={} expected {} confidence {}",
-                                step.step_index + 1,
-                                step.p_success
-                                    .map(|value| format!("{:.4}%", value * 100.0))
-                                    .unwrap_or_else(|| "-".to_string()),
-                                step.expected_attempts
-                                    .map(|value| format!("{value:.2}"))
-                                    .unwrap_or_else(|| "-".to_string()),
-                                step.confidence_attempts
-                                    .map(|value| value.to_string())
-                                    .unwrap_or_else(|| "-".to_string())
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    warnings
-                );
-            }
-            Err(error) => self.output = format!("Simulation failed: {error}"),
         }
     }
 
@@ -3795,11 +3721,72 @@ impl BuilderState {
         self.output = format!("Saved {}\n{}", path.display(), self.output);
     }
 
-    fn plan_settings_ui(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Plan");
-        ui.horizontal_wrapped(|ui| {
+    fn plan_header_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        plan_path: &mut String,
+        plan_file_chosen: &mut bool,
+    ) {
+        ui.horizontal(|ui| {
             ui.label("Name");
             ui.add(egui::TextEdit::singleline(&mut self.plan.name).desired_width(220.0));
+        });
+        let mut save_as = false;
+        let mut load = false;
+        ui.horizontal(|ui| {
+            if ui.button("Save").clicked() {
+                if *plan_file_chosen {
+                    self.save(plan_path.as_str());
+                } else {
+                    save_as = true;
+                }
+            }
+            if ui.button("Save As").clicked() {
+                save_as = true;
+            }
+            if ui.button("Load").clicked() {
+                load = true;
+            }
+            if ui.button("Validate").clicked() {
+                self.validate();
+            }
+        });
+        if save_as {
+            let current = plan_path.clone();
+            if let Some(selected) = pick_path(&current, PathKind::SaveFile, "plans") {
+                *plan_path = selected.display().to_string();
+                *plan_file_chosen = true;
+                self.save(plan_path.as_str());
+            }
+        }
+        if load {
+            let current = plan_path.clone();
+            if let Some(selected) = pick_path(&current, PathKind::File, "plans") {
+                *plan_path = selected.display().to_string();
+                *plan_file_chosen = true;
+                self.load_from_path(plan_path.as_str());
+            }
+        }
+    }
+
+    fn load_from_path(&mut self, plan_path: &str) {
+        match PlanFile::load(Path::new(plan_path)) {
+            Ok(PlanFile::Steps(plan)) => {
+                self.load_plan(plan);
+                self.output = format!("Loaded {plan_path}\n{}", self.output);
+            }
+            Ok(PlanFile::Legacy(_)) => {
+                self.output = "Legacy schema 1 plans cannot be edited in the builder.".to_string();
+            }
+            Err(error) => {
+                self.output = format!("Cannot load plan: {error}");
+            }
+        }
+    }
+
+    fn simulation_options_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label("Plan options");
+        ui.horizontal_wrapped(|ui| {
             ui.label("Start");
             egui::ComboBox::from_id_salt("builder_start")
                 .selected_text(format!("{:?}", self.plan.start))
@@ -3834,8 +3821,10 @@ impl BuilderState {
         });
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, plan_path: &str) {
-        self.plan_settings_ui(ui);
+    fn ui(&mut self, ui: &mut egui::Ui, plan_path: &mut String, plan_file_chosen: &mut bool) {
+        self.plan_header_ui(ui, plan_path, plan_file_chosen);
+        ui.separator();
+        output_block(ui, &self.output);
         ui.separator();
         ui.heading("Base");
         ui.horizontal(|ui| {
@@ -4250,59 +4239,6 @@ impl BuilderState {
                 self.rebuild_pool();
             }
         }
-
-        ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button("Validate").clicked() {
-                self.validate();
-            }
-            if ui
-                .add_enabled(!self.simulating, egui::Button::new("Simulate 1k"))
-                .clicked()
-            {
-                self.simulate_requested = true;
-                self.simulating = true;
-                self.output = "Simulating 1,000 runs...".to_string();
-            }
-            if ui.button("Validate & Save").clicked() {
-                self.save(plan_path);
-            }
-            if ui.button("Recompute probabilities").clicked() {
-                self.rebuild_pool();
-            }
-        });
-        if !self.estimates.is_empty() {
-            ui.separator();
-            ui.label("Step probabilities");
-            for (index, estimate) in self.estimates.iter().enumerate() {
-                if let Some(estimate) = estimate {
-                    ui.monospace(format!(
-                        "{}. p={} expected {} confidence {}",
-                        index + 1,
-                        estimate
-                            .p_success
-                            .map(|value| format!("{:.4}%", value * 100.0))
-                            .unwrap_or_else(|| "-".to_string()),
-                        estimate
-                            .expected_attempts
-                            .map(|value| format!("{value:.2}"))
-                            .unwrap_or_else(|| "-".to_string()),
-                        estimate
-                            .confidence_attempts
-                            .map(|value| value.to_string())
-                            .unwrap_or_else(|| "-".to_string())
-                    ));
-                } else if let Some(step) = self.plan.steps.get(index) {
-                    ui.monospace(format!(
-                        "{}. {}: run simulation for probability",
-                        index + 1,
-                        step.name
-                    ));
-                }
-            }
-        }
-        ui.separator();
-        output(ui, &self.output);
     }
 }
 
