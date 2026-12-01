@@ -2939,14 +2939,14 @@ fn format_progress(progress: &SessionProgress) -> String {
             evaluation_summary(progress.evaluation.as_ref())
         ),
         ProgressKind::Applied => format!(
-            "step {} | action {} | {} | {:.1}s | {}",
-            progress.step,
+            "#{} | step {} | {:.1}s | {} | {}",
             progress.currency_actions,
+            progress.step_index + 1,
+            progress.elapsed_seconds,
             progress
                 .currency
                 .map(|currency| currency.label().to_string())
                 .unwrap_or_else(|| "?".to_string()),
-            progress.elapsed_seconds,
             evaluation_summary(progress.evaluation.as_ref())
         ),
     }
@@ -2954,17 +2954,27 @@ fn format_progress(progress: &SessionProgress) -> String {
 
 fn evaluation_summary(evaluation: Option<&poe_craft::GoalEvaluation>) -> String {
     match evaluation {
-        Some(evaluation) => format!(
-            "score {}, {}/{} required, {}",
-            evaluation.score,
-            evaluation.required_matched,
-            evaluation.required_total,
-            if evaluation.satisfied {
-                "satisfied"
-            } else {
-                "not satisfied"
+        Some(evaluation) => {
+            let mut parts = Vec::new();
+            if evaluation.weighted_total > 0 {
+                parts.push(format!("score {}", evaluation.score));
             }
-        ),
+            if evaluation.required_total > 0 {
+                parts.push(format!(
+                    "{}/{} required",
+                    evaluation.required_matched, evaluation.required_total
+                ));
+            }
+            parts.push(
+                if evaluation.satisfied {
+                    "satisfied"
+                } else {
+                    "not satisfied"
+                }
+                .to_string(),
+            );
+            parts.join(", ")
+        }
         None => "-".to_string(),
     }
 }
@@ -5416,5 +5426,67 @@ mod tests {
         assert!(text.contains("Stopped by user."));
         assert!(text.contains("Cost: mean 1.234 chaos"));
         assert!(text.contains("Attempts: 2807 / 1000 target (4 runs)"));
+    }
+
+    #[test]
+    fn live_event_uses_action_number_and_plan_step() {
+        let progress = SessionProgress {
+            kind: ProgressKind::Applied,
+            step_index: 0,
+            currency_actions: 197,
+            currency: Some(Currency::Alt),
+            evaluation: None,
+            elapsed_seconds: 48.5,
+            warning: None,
+        };
+        assert_eq!(
+            format_progress(&progress),
+            "#197 | step 1 | 48.5s | Orb of Alteration | -"
+        );
+    }
+
+    fn evaluation(
+        score: i32,
+        required_total: usize,
+        required_matched: usize,
+        weighted_total: usize,
+        satisfied: bool,
+    ) -> poe_craft::GoalEvaluation {
+        poe_craft::GoalEvaluation {
+            satisfied,
+            counts_ok: true,
+            score,
+            prefixes: 0,
+            suffixes: 0,
+            open_prefixes: 0,
+            open_suffixes: 0,
+            required_total,
+            required_matched,
+            weighted_total,
+            weighted_matched: 0,
+            missing_required: Vec::new(),
+            matched_weighted: Vec::new(),
+            distinct_failure: false,
+        }
+    }
+
+    #[test]
+    fn evaluation_summary_omits_absent_parts() {
+        assert_eq!(
+            evaluation_summary(Some(&evaluation(0, 0, 0, 0, false))),
+            "not satisfied"
+        );
+        assert_eq!(
+            evaluation_summary(Some(&evaluation(0, 1, 0, 0, false))),
+            "0/1 required, not satisfied"
+        );
+        assert_eq!(
+            evaluation_summary(Some(&evaluation(3, 0, 0, 2, false))),
+            "score 3, not satisfied"
+        );
+        assert_eq!(
+            evaluation_summary(Some(&evaluation(3, 1, 1, 2, true))),
+            "score 3, 1/1 required, satisfied"
+        );
     }
 }

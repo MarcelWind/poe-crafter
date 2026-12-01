@@ -105,7 +105,7 @@ pub enum ProgressKind {
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionProgress {
     pub kind: ProgressKind,
-    pub step: u32,
+    pub step_index: usize,
     pub currency_actions: u32,
     pub currency: Option<Currency>,
     pub evaluation: Option<GoalEvaluation>,
@@ -345,6 +345,13 @@ impl<'a> CraftSession<'a> {
         }
     }
 
+    fn current_step_index(&self) -> usize {
+        match &self.plan {
+            PlanFile::Steps(_) => self.runner.current_step,
+            PlanFile::Legacy(_) => 0,
+        }
+    }
+
     fn failed(&self) -> Option<String> {
         self.runner.failed.clone()
     }
@@ -404,7 +411,7 @@ impl<'a> CraftSession<'a> {
         let mut current_fingerprint = fingerprint(&current.text);
         self.emit(SessionProgress {
             kind: ProgressKind::Started,
-            step: 0,
+            step_index: self.current_step_index(),
             currency_actions: 0,
             currency: None,
             evaluation: Some(current.evaluation.clone()),
@@ -520,6 +527,7 @@ impl<'a> CraftSession<'a> {
                 }
                 let before_text = current.text.clone();
                 let before_fingerprint = current_fingerprint;
+                let plan_step = self.current_step_index();
                 self.begin_held(currency)?;
                 self.use_held()?;
 
@@ -551,7 +559,7 @@ impl<'a> CraftSession<'a> {
 
                 if let Some(logger) = self.logger.as_mut() {
                     logger.write_event(&SessionEvent {
-                        step: steps,
+                        step: plan_step as u32 + 1,
                         action: currency_actions,
                         currency: currency.key().to_string(),
                         before_text,
@@ -566,7 +574,7 @@ impl<'a> CraftSession<'a> {
 
                 self.emit(SessionProgress {
                     kind: ProgressKind::Applied,
-                    step: steps,
+                    step_index: plan_step,
                     currency_actions,
                     currency: Some(currency),
                     evaluation: Some(after.evaluation.clone()),
@@ -628,6 +636,7 @@ impl<'a> CraftSession<'a> {
 
             self.end_held()?;
 
+            let plan_step = self.current_step_index();
             let last_currency = currencies.last().copied();
             for currency in currencies {
                 self.check_gate()?;
@@ -716,7 +725,7 @@ impl<'a> CraftSession<'a> {
 
                 if let Some(logger) = self.logger.as_mut() {
                     logger.write_event(&SessionEvent {
-                        step: steps,
+                        step: plan_step as u32 + 1,
                         action: currency_actions,
                         currency: currency.key().to_string(),
                         before_text,
@@ -731,7 +740,7 @@ impl<'a> CraftSession<'a> {
 
                 self.emit(SessionProgress {
                     kind: ProgressKind::Applied,
-                    step: steps,
+                    step_index: plan_step,
                     currency_actions,
                     currency: Some(currency),
                     evaluation: Some(after.evaluation.clone()),
@@ -1406,7 +1415,9 @@ scour = 0.05
         let progress = seen.borrow();
         assert_eq!(progress.len(), 2);
         assert_eq!(progress[0].kind, ProgressKind::Started);
+        assert_eq!(progress[0].step_index, 0);
         assert_eq!(progress[1].kind, ProgressKind::Applied);
+        assert_eq!(progress[1].step_index, 0);
         assert_eq!(progress[1].currency, Some(Currency::Alt));
         assert_eq!(progress[1].currency_actions, 1);
     }
