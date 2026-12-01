@@ -23,9 +23,9 @@ pub use probability::{
     analytic_estimates, attempts_for_confidence, expected_attempts, EstimateSource, StepEstimate,
 };
 pub use sim::{
-    next_action, simulate, simulate_build, simulate_build_with_limit, simulate_with_options,
-    step_action_is_primary, BuildRunOutcome, BuildSimLimit, BuildSimulationReport, BuildSimulator,
-    CurrencyCounts, NextAction, PoolRoller, RunOutcome, SimError, SimulationReport, Simulator,
-    StepRunner, StepTransition,
+    next_action, simulate, simulate_build, simulate_build_streaming, simulate_build_with_limit,
+    simulate_with_options, step_action_is_primary, BuildRunOutcome, BuildSimLimit,
+    BuildSimProgress, BuildSimulationReport, BuildSimulator, CurrencyCounts, NextAction,
+    PoolRoller, RunOutcome, SimError, SimulationReport, Simulator, StepRunner, StepTransition,
 };
 pub use state::{CraftRarity, ItemState, StateMod};

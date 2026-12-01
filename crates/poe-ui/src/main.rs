@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use poe_craft::{
-    analytic_estimates, is_supported_base, simulate_build_with_limit, AugmentMode, BaseSpec,
-    BuildOptions, BuildPlan, BuildSimLimit, Costs, Goal, OnFail, PlanFile, PlanStep, Pool, PoolMod,
-    Requirement, Slot, StartRarity, StepAction,
+    analytic_estimates, attempts_for_confidence, expected_attempts, is_supported_base,
+    simulate_build_streaming, AugmentMode, BaseSpec, BuildOptions, BuildPlan, BuildSimLimit,
+    BuildSimProgress, Costs, EstimateSource, Goal, OnFail, PlanFile, PlanStep, Pool, PoolMod,
+    Requirement, SimError, Slot, StartRarity, StepAction, StepEstimate,
 };
 use poe_data::{load_cache, BaseItem, PobData};
 use poe_input::{
@@ -33,6 +34,7 @@ use poe_timing::DelaySettings;
 const DATA_LOCK: &str = "data/pob-lock.json";
 const DATA_DIR: &str = "data/pob";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const SIMULATION_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
 fn updates_installable() -> bool {
     !cfg!(debug_assertions) || std::env::var_os("POE_CRAFTER_ALLOW_DEBUG_UPDATE").is_some()
@@ -71,6 +73,7 @@ enum WorkerMessage {
     Inspected(Result<String, String>),
     PlanValidated(Result<String, String>),
     Simulated(Result<String, String>),
+    SimulationProgress(String),
     Preview(Result<String, String>),
     Progress(SessionProgress),
     Session(Box<Result<SessionReport, String>>),
@@ -168,6 +171,10 @@ struct PoEApp {
     status: String,
     busy: bool,
     running: bool,
+    simulation_running: bool,
+    simulation_stopping: bool,
+    simulation_cancel: Option<Arc<AtomicBool>>,
+    simulation_progress: Option<String>,
     update_busy: bool,
     update_output: String,
     cancel: Option<Arc<AtomicBool>>,
@@ -219,6 +226,10 @@ impl PoEApp {
             status: "Ready".to_string(),
             busy: false,
             running: false,
+            simulation_running: false,
+            simulation_stopping: false,
+            simulation_cancel: None,
+            simulation_progress: None,
             update_busy: false,
             update_output: String::new(),
             cancel: None,
@@ -442,7 +453,16 @@ impl PoEApp {
                 }
                 WorkerMessage::Simulated(result) => {
                     self.busy = false;
+                    self.simulation_running = false;
+                    self.simulation_stopping = false;
+                    self.simulation_cancel = None;
+                    self.simulation_progress = None;
                     self.plan_output = result.unwrap_or_else(|error| error);
+                }
+                WorkerMessage::SimulationProgress(text) => {
+                    if !self.simulation_stopping {
+                        self.simulation_progress = Some(text);
+                    }
                 }
                 WorkerMessage::Preview(result) => {
                     self.busy = false;
@@ -1914,6 +1934,9 @@ impl PoEApp {
     }
 
     fn start_validate(&mut self) {
+        if self.busy || self.simulation_running {
+            return;
+        }
         let Some(builder) = self.builder.as_ref() else {
             self.plan_output = "Open the Plan tab and load a plan first.".to_string();
             return;
@@ -1930,6 +1953,9 @@ impl PoEApp {
     }
 
     fn start_simulation(&mut self) {
+        if self.busy || self.simulation_running {
+            return;
+        }
         let cost_config = self.config.costs.clone();
         let Some(builder) = self.builder.as_ref() else {
             self.plan_output = "Open the Plan tab and load a plan first.".to_string();
@@ -1950,17 +1976,25 @@ impl PoEApp {
         } else {
             random_seed()
         };
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.simulation_cancel = Some(cancel.clone());
+        self.simulation_running = true;
+        self.simulation_stopping = false;
+        self.simulation_progress = Some("Starting simulation...".to_string());
         self.busy = true;
-        self.plan_output = match limit {
-            BuildSimLimit::Items(_) => format!("Simulating up to {count} items..."),
-            BuildSimLimit::Attempts(_) => format!("Simulating up to {count} attempts..."),
-            BuildSimLimit::Runs(_) => format!("Simulating {count} runs..."),
-        };
+        self.plan_output.clear();
         let sender = self.sender.clone();
         thread::spawn(move || {
-            let result = simulate_build_plan(&data, plan, limit, seed);
-            let _ = sender.send(WorkerMessage::Simulated(result));
+            run_simulation_worker(data, plan, limit, seed, cancel, sender);
         });
+    }
+
+    fn stop_simulation(&mut self) {
+        if let Some(cancel) = &self.simulation_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.simulation_stopping = true;
+        self.simulation_progress = Some("Stopping...".to_string());
     }
 
     fn start_session(&mut self) {
@@ -2312,68 +2346,101 @@ impl PoEApp {
         if !self.ensure_builder_loaded(ui) {
             return;
         }
-        if let Some(builder) = self.builder.as_mut() {
-            builder.simulation_options_ui(ui);
-        }
+        let controls_enabled = !self.simulation_running;
+        ui.add_enabled_ui(controls_enabled, |ui| {
+            if let Some(builder) = self.builder.as_mut() {
+                builder.simulation_options_ui(ui);
+            }
+        });
         ui.separator();
-        let mut costs_changed = false;
-        if ui
-            .checkbox(&mut self.config.costs.compute_costs, "Compute Costs")
-            .changed()
-        {
-            costs_changed = true;
-        }
-        if self.config.costs.compute_costs {
-            ui.horizontal(|ui| {
-                ui.label("Prices");
-                costs_changed |= ui
-                    .selectable_value(
-                        &mut self.config.cost_currency_per_chaos,
-                        false,
-                        "chaos / currency",
-                    )
-                    .changed();
-                costs_changed |= ui
-                    .selectable_value(
-                        &mut self.config.cost_currency_per_chaos,
-                        true,
-                        "currency / chaos",
-                    )
-                    .changed();
-            });
-            let currency_per_chaos = self.config.cost_currency_per_chaos;
-            costs_changed |= price_table_ui(ui, &mut self.config.costs, currency_per_chaos);
-        }
-        if costs_changed {
-            self.save_config();
-        }
+        ui.add_enabled_ui(controls_enabled, |ui| {
+            let mut costs_changed = false;
+            if ui
+                .checkbox(&mut self.config.costs.compute_costs, "Compute Costs")
+                .changed()
+            {
+                costs_changed = true;
+            }
+            if self.config.costs.compute_costs {
+                ui.horizontal(|ui| {
+                    ui.label("Prices");
+                    costs_changed |= ui
+                        .selectable_value(
+                            &mut self.config.cost_currency_per_chaos,
+                            false,
+                            "chaos / currency",
+                        )
+                        .changed();
+                    costs_changed |= ui
+                        .selectable_value(
+                            &mut self.config.cost_currency_per_chaos,
+                            true,
+                            "currency / chaos",
+                        )
+                        .changed();
+                });
+                let currency_per_chaos = self.config.cost_currency_per_chaos;
+                costs_changed |= price_table_ui(ui, &mut self.config.costs, currency_per_chaos);
+            }
+            if costs_changed {
+                self.save_config();
+            }
+        });
         ui.separator();
         let mut simulate = false;
         let mut validate = false;
+        let mut stop = false;
         ui.horizontal(|ui| {
-            if ui.button("Simulate").clicked() {
+            if self.simulation_running {
+                let label = if self.simulation_stopping {
+                    "Stopping..."
+                } else {
+                    "Stop"
+                };
+                if ui
+                    .add_enabled(!self.simulation_stopping, egui::Button::new(label))
+                    .clicked()
+                {
+                    stop = true;
+                }
+                ui.spinner();
+            } else if ui
+                .add_enabled(!self.busy, egui::Button::new("Simulate"))
+                .clicked()
+            {
                 simulate = true;
             }
-            if ui.button("Validate").clicked() {
+            if ui
+                .add_enabled(
+                    !self.simulation_running && !self.busy,
+                    egui::Button::new("Validate"),
+                )
+                .clicked()
+            {
                 validate = true;
             }
         });
-        if let Some(builder) = self.builder.as_mut() {
-            ui.horizontal(|ui| {
-                let count_label = if self.items_mode { "Items" } else { "Attempts" };
-                ui.checkbox(&mut self.items_mode, count_label);
-                ui.add(egui::DragValue::new(&mut self.runs).range(1..=1_000_000));
-                ui.label("Confidence");
-                ui.add(
-                    egui::DragValue::new(&mut builder.plan.options.confidence)
-                        .range(0.01..=0.999)
-                        .speed(0.005),
-                );
-                ui.checkbox(&mut self.seed_enabled, "Seed");
-                if self.seed_enabled {
-                    ui.add(egui::DragValue::new(&mut self.seed));
-                }
-            });
+        ui.add_enabled_ui(controls_enabled, |ui| {
+            if let Some(builder) = self.builder.as_mut() {
+                ui.horizontal(|ui| {
+                    let count_label = if self.items_mode { "Items" } else { "Attempts" };
+                    ui.checkbox(&mut self.items_mode, count_label);
+                    ui.add(egui::DragValue::new(&mut self.runs).range(1..=1_000_000));
+                    ui.label("Confidence");
+                    ui.add(
+                        egui::DragValue::new(&mut builder.plan.options.confidence)
+                            .range(0.01..=0.999)
+                            .speed(0.005),
+                    );
+                    ui.checkbox(&mut self.seed_enabled, "Seed");
+                    if self.seed_enabled {
+                        ui.add(egui::DragValue::new(&mut self.seed));
+                    }
+                });
+            }
+        });
+        if stop {
+            self.stop_simulation();
         }
         if validate {
             self.start_validate();
@@ -2382,7 +2449,16 @@ impl PoEApp {
             self.start_simulation();
         }
         ui.separator();
-        output(ui, &self.plan_output);
+        if self.simulation_running {
+            output(
+                ui,
+                self.simulation_progress
+                    .as_deref()
+                    .unwrap_or("Starting simulation..."),
+            );
+        } else {
+            output(ui, &self.plan_output);
+        }
     }
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
@@ -4503,53 +4579,218 @@ fn validate_build_plan(data: &PobData, plan: &BuildPlan) -> Result<String, Strin
     Ok(out)
 }
 
-fn simulate_build_plan(
-    data: &PobData,
+fn run_simulation_worker(
+    data: Arc<PobData>,
     plan: BuildPlan,
     limit: BuildSimLimit,
     seed: u64,
-) -> Result<String, String> {
+    cancel: Arc<AtomicBool>,
+    sender: Sender<WorkerMessage>,
+) {
+    let plan_name = plan.name.clone();
     let compute_costs = plan.options.compute_costs;
-    let report = simulate_build_with_limit(data, plan, limit, seed, None, None)
-        .map_err(|error| error.to_string())?;
-    let mut out = format!("Plan: {}\nSeed: {}\n", report.plan_name, report.seed);
-    match report.limit {
+    let confidence = plan.options.confidence;
+    let start = Instant::now();
+    let mut last_emit = start;
+    let mut first_emit = true;
+    let progress_sender = sender.clone();
+    let result = {
+        let mut on_progress = |progress: &BuildSimProgress<'_>| {
+            if !first_emit && last_emit.elapsed() < SIMULATION_PROGRESS_INTERVAL {
+                return;
+            }
+            first_emit = false;
+            last_emit = Instant::now();
+            let text = format_simulation_progress(
+                progress,
+                &plan_name,
+                seed,
+                limit,
+                compute_costs,
+                confidence,
+                start.elapsed(),
+            );
+            let _ = progress_sender.send(WorkerMessage::SimulationProgress(text));
+        };
+        simulate_build_streaming(
+            &data,
+            plan,
+            limit,
+            seed,
+            None,
+            Some(&cancel),
+            Some(&mut on_progress),
+        )
+    };
+    let text = match result {
+        Ok(report) => format_simulation_report(&report, compute_costs),
+        Err(SimError::Cancelled) => "Simulation stopped before any runs completed.".to_string(),
+        Err(error) => format!("Simulation failed: {error}"),
+    };
+    let _ = sender.send(WorkerMessage::Simulated(Ok(text)));
+}
+
+struct SimulationDisplay<'a> {
+    plan_name: &'a str,
+    seed: u64,
+    limit: BuildSimLimit,
+    completed_runs: u64,
+    total_attempts: u64,
+    successes: u64,
+    mean_attempts: f64,
+    mean_cost: f64,
+    mean_currency: &'a BTreeMap<String, f64>,
+    steps: &'a [StepEstimate],
+    compute_costs: bool,
+    elapsed: Option<Duration>,
+    cancelled: bool,
+    truncated: bool,
+}
+
+fn format_simulation_report(
+    report: &poe_craft::BuildSimulationReport,
+    compute_costs: bool,
+) -> String {
+    let display = SimulationDisplay {
+        plan_name: &report.plan_name,
+        seed: report.seed,
+        limit: report.limit,
+        completed_runs: report.completed_runs,
+        total_attempts: report.total_attempts,
+        successes: report.successes,
+        mean_attempts: report.mean_attempts,
+        mean_cost: report.mean_cost,
+        mean_currency: &report.mean_currency,
+        steps: &report.steps,
+        compute_costs,
+        elapsed: None,
+        cancelled: report.cancelled,
+        truncated: report.truncated,
+    };
+    format_simulation_text(&display)
+}
+
+fn format_simulation_progress(
+    progress: &BuildSimProgress<'_>,
+    plan_name: &str,
+    seed: u64,
+    limit: BuildSimLimit,
+    compute_costs: bool,
+    confidence: f64,
+    elapsed: Duration,
+) -> String {
+    let completed_runs = progress.completed_runs;
+    let mean_attempts = if completed_runs > 0 {
+        progress.total_attempts as f64 / completed_runs as f64
+    } else {
+        0.0
+    };
+    let mean_cost = if completed_runs > 0 {
+        progress.total_cost / completed_runs as f64
+    } else {
+        0.0
+    };
+    let mean_currency = if completed_runs > 0 {
+        progress
+            .total_currency
+            .to_map()
+            .into_iter()
+            .map(|(name, value)| (name, value / completed_runs as f64))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let steps = progress
+        .step_actions
+        .iter()
+        .zip(progress.step_accepts.iter())
+        .enumerate()
+        .map(|(index, (actions, accepts))| {
+            let p = (*actions > 0).then_some(*accepts as f64 / *actions as f64);
+            StepEstimate {
+                step_index: index,
+                p_success: p,
+                source: EstimateSource::MonteCarlo,
+                expected_attempts: p.and_then(expected_attempts),
+                confidence_attempts: p.and_then(|p| attempts_for_confidence(p, confidence)),
+                actions: *actions,
+                accepts: *accepts,
+                note: None,
+            }
+        })
+        .collect::<Vec<_>>();
+    let display = SimulationDisplay {
+        plan_name,
+        seed,
+        limit,
+        completed_runs,
+        total_attempts: progress.total_attempts,
+        successes: progress.successes,
+        mean_attempts,
+        mean_cost,
+        mean_currency: &mean_currency,
+        steps: &steps,
+        compute_costs,
+        elapsed: Some(elapsed),
+        cancelled: false,
+        truncated: false,
+    };
+    format_simulation_text(&display)
+}
+
+fn format_simulation_text(display: &SimulationDisplay<'_>) -> String {
+    let mut out = String::new();
+    if let Some(elapsed) = display.elapsed {
+        out.push_str(&format!(
+            "Simulating... elapsed {:.1}s\n",
+            elapsed.as_secs_f64()
+        ));
+    }
+    out.push_str(&format!(
+        "Plan: {}\nSeed: {}\n",
+        display.plan_name, display.seed
+    ));
+    match display.limit {
         BuildSimLimit::Runs(requested) => out.push_str(&format!(
             "Runs: {} completed / {requested} requested\n",
-            report.completed_runs
+            display.completed_runs
         )),
         BuildSimLimit::Items(target) => out.push_str(&format!(
             "Items: {} succeeded / {target} target ({} runs)\n",
-            report.successes, report.completed_runs
+            display.successes, display.completed_runs
         )),
         BuildSimLimit::Attempts(target) => out.push_str(&format!(
             "Attempts: {} / {target} target ({} runs)\n",
-            report.total_attempts, report.completed_runs
+            display.total_attempts, display.completed_runs
         )),
     }
     out.push_str(&format!(
         "Success rate: {:.4}% ({}/{} attempts)\nAttempts: mean {:.2}\n",
-        if report.total_attempts > 0 {
-            report.successes as f64 / report.total_attempts as f64 * 100.0
+        if display.total_attempts > 0 {
+            display.successes as f64 / display.total_attempts as f64 * 100.0
         } else {
             0.0
         },
-        report.successes,
-        report.total_attempts,
-        report.mean_attempts
+        display.successes,
+        display.total_attempts,
+        display.mean_attempts
     ));
-    if compute_costs {
-        out.push_str(&format!("Cost: mean {:.3} chaos\n", report.mean_cost));
+    if display.compute_costs {
+        out.push_str(&format!("Cost: mean {:.3} chaos\n", display.mean_cost));
     }
     out.push_str(&format!(
         "Currency/run: {}\n",
-        format_currency_map(&report.mean_currency)
+        format_currency_map(display.mean_currency)
     ));
-    if report.truncated {
-        out.push_str("Stopped at the attempt safety cap.\n");
+    if display.elapsed.is_none() {
+        if display.cancelled {
+            out.push_str("Stopped by user.\n");
+        } else if display.truncated {
+            out.push_str("Stopped at the attempt safety cap.\n");
+        }
     }
     out.push_str("Steps:\n");
-    for step in &report.steps {
+    for step in display.steps {
         out.push_str(&format!(
             "  {}: p={} expected {} confidence {} | actions {} accepts {}\n",
             step.step_index + 1,
@@ -4566,7 +4807,7 @@ fn simulate_build_plan(
             step.accepts
         ));
     }
-    Ok(out)
+    out
 }
 
 fn format_currency_map(map: &std::collections::BTreeMap<String, f64>) -> String {
@@ -5141,5 +5382,57 @@ mod tests {
         let mut entry = pool_mod("# to maximum Life", "Hale", 2, &[(1.0, 3.0), (4.0, 4.0)]);
         entry.stat_lines[0].flat.push(0.4);
         assert_eq!(pool_mod_tier_label(&entry), "(1-3, 4, 0.4) \"Hale\" | T2");
+    }
+
+    #[test]
+    fn simulation_live_text_uses_attempt_success_rate_and_omits_disabled_cost() {
+        let currency = BTreeMap::new();
+        let steps = Vec::new();
+        let display = SimulationDisplay {
+            plan_name: "Test",
+            seed: 7,
+            limit: BuildSimLimit::Attempts(1_000),
+            completed_runs: 4,
+            total_attempts: 2_807,
+            successes: 4,
+            mean_attempts: 701.75,
+            mean_cost: 0.0,
+            mean_currency: &currency,
+            steps: &steps,
+            compute_costs: false,
+            elapsed: Some(Duration::from_millis(1_500)),
+            cancelled: false,
+            truncated: false,
+        };
+        let text = format_simulation_text(&display);
+        assert!(text.contains("Simulating... elapsed 1.5s"));
+        assert!(text.contains("Success rate: 0.1425% (4/2807 attempts)"));
+        assert!(!text.contains("Cost: mean"));
+    }
+
+    #[test]
+    fn simulation_final_text_marks_cancellation_and_shows_enabled_cost() {
+        let currency = BTreeMap::from([("alt".to_string(), 700.75)]);
+        let steps = Vec::new();
+        let display = SimulationDisplay {
+            plan_name: "Test",
+            seed: 7,
+            limit: BuildSimLimit::Attempts(1_000),
+            completed_runs: 4,
+            total_attempts: 2_807,
+            successes: 4,
+            mean_attempts: 701.75,
+            mean_cost: 1.234,
+            mean_currency: &currency,
+            steps: &steps,
+            compute_costs: true,
+            elapsed: None,
+            cancelled: true,
+            truncated: false,
+        };
+        let text = format_simulation_text(&display);
+        assert!(text.contains("Stopped by user."));
+        assert!(text.contains("Cost: mean 1.234 chaos"));
+        assert!(text.contains("Attempts: 2807 / 1000 target (4 runs)"));
     }
 }

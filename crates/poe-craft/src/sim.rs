@@ -1,6 +1,7 @@
 //! Crafting strategy state machine and Monte Carlo simulation.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use thiserror::Error;
@@ -29,6 +30,8 @@ pub enum SimError {
     Build(#[from] BuildError),
     #[error("invalid simulation: {0}")]
     Invalid(String),
+    #[error("simulation stopped by user")]
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -537,6 +540,7 @@ impl StepRunner {
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildRunOutcome {
     pub success: bool,
+    pub cancelled: bool,
     pub attempts: u32,
     pub currency: CurrencyCounts,
     pub step_actions: Vec<u64>,
@@ -578,7 +582,7 @@ impl BuildSimulator {
     }
 
     pub fn run_once(&self, rng: &mut Rng, max_actions: u32) -> BuildRunOutcome {
-        self.run_once_limited(rng, max_actions, None)
+        self.run_once_limited(rng, max_actions, None, None)
     }
 
     pub fn run_once_limited(
@@ -586,6 +590,7 @@ impl BuildSimulator {
         rng: &mut Rng,
         max_actions: u32,
         max_attempts: Option<u32>,
+        cancel: Option<&AtomicBool>,
     ) -> BuildRunOutcome {
         let mut state = self.initial_state(rng);
         let mut runner = StepRunner::new();
@@ -600,6 +605,7 @@ impl BuildSimulator {
             if runner.finished {
                 return BuildRunOutcome {
                     success: true,
+                    cancelled: false,
                     attempts,
                     currency,
                     step_actions,
@@ -609,6 +615,17 @@ impl BuildSimulator {
             if runner.failed.is_some() {
                 return BuildRunOutcome {
                     success: false,
+                    cancelled: false,
+                    attempts,
+                    currency,
+                    step_actions,
+                    step_accepts,
+                };
+            }
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return BuildRunOutcome {
+                    success: false,
+                    cancelled: true,
                     attempts,
                     currency,
                     step_actions,
@@ -618,6 +635,7 @@ impl BuildSimulator {
             if max_attempts.is_some_and(|limit| attempts >= limit) {
                 return BuildRunOutcome {
                     success: false,
+                    cancelled: false,
                     attempts,
                     currency,
                     step_actions,
@@ -627,6 +645,7 @@ impl BuildSimulator {
             if actions >= max_actions {
                 return BuildRunOutcome {
                     success: false,
+                    cancelled: false,
                     attempts,
                     currency,
                     step_actions,
@@ -638,6 +657,7 @@ impl BuildSimulator {
                 let success = runner.finished && runner.failed.is_none();
                 return BuildRunOutcome {
                     success,
+                    cancelled: false,
                     attempts,
                     currency,
                     step_actions,
@@ -678,6 +698,7 @@ impl BuildSimulator {
             if transition == StepTransition::Failed {
                 return BuildRunOutcome {
                     success: false,
+                    cancelled: false,
                     attempts,
                     currency,
                     step_actions,
@@ -1182,6 +1203,16 @@ pub enum BuildSimLimit {
     Attempts(u64),
 }
 
+pub struct BuildSimProgress<'a> {
+    pub completed_runs: u64,
+    pub total_attempts: u64,
+    pub successes: u64,
+    pub total_cost: f64,
+    pub total_currency: &'a CurrencyCounts,
+    pub step_actions: &'a [u64],
+    pub step_accepts: &'a [u64],
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildSimulationReport {
     pub plan_name: String,
@@ -1192,6 +1223,7 @@ pub struct BuildSimulationReport {
     pub runs: u64,
     pub completed_runs: u64,
     pub truncated: bool,
+    pub cancelled: bool,
     pub attempt_budget: Option<u64>,
     pub total_attempts: u64,
     pub successes: u64,
@@ -1230,6 +1262,44 @@ pub fn simulate_build_with_limit(
     seed: u64,
     max_total_attempts: Option<u64>,
     mut progress: Option<&mut dyn FnMut(u64, u64)>,
+) -> Result<BuildSimulationReport, SimError> {
+    let limit_value = match limit {
+        BuildSimLimit::Runs(value)
+        | BuildSimLimit::Items(value)
+        | BuildSimLimit::Attempts(value) => value,
+    };
+    let progress_step = (limit_value / 10).max(1);
+    let mut adapter = |snapshot: &BuildSimProgress<'_>| {
+        let done = match limit {
+            BuildSimLimit::Runs(_) => snapshot.completed_runs,
+            BuildSimLimit::Items(_) => snapshot.successes.min(limit_value),
+            BuildSimLimit::Attempts(_) => snapshot.total_attempts.min(limit_value),
+        };
+        if let Some(callback) = progress.as_mut() {
+            if done > 0 && (done.is_multiple_of(progress_step) || done >= limit_value) {
+                (**callback)(done, limit_value);
+            }
+        }
+    };
+    simulate_build_streaming(
+        data,
+        plan,
+        limit,
+        seed,
+        max_total_attempts,
+        None,
+        Some(&mut adapter),
+    )
+}
+
+pub fn simulate_build_streaming(
+    data: &PobData,
+    plan: BuildPlan,
+    limit: BuildSimLimit,
+    seed: u64,
+    max_total_attempts: Option<u64>,
+    cancel: Option<&AtomicBool>,
+    mut progress: Option<&mut dyn FnMut(&BuildSimProgress<'_>)>,
 ) -> Result<BuildSimulationReport, SimError> {
     let limit_value = match limit {
         BuildSimLimit::Runs(value)
@@ -1285,13 +1355,17 @@ pub fn simulate_build_with_limit(
         ),
         BuildSimLimit::Attempts(attempts) => (Some(attempts), None, Some(attempts), Some(attempts)),
     };
-    let progress_step = (limit_value / 10).max(1);
     let attempt_stop = match limit {
         BuildSimLimit::Attempts(_) => attempt_target,
         _ => attempt_budget,
     };
+    let mut cancelled = false;
 
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            cancelled = true;
+            break;
+        }
         if let Some(target) = item_target {
             if successes >= target {
                 break;
@@ -1323,9 +1397,9 @@ pub fn simulate_build_with_limit(
         let outcome = match remaining_attempts {
             Some(remaining) => {
                 let remaining = remaining.min(u32::MAX as u64) as u32;
-                simulator.run_once_limited(&mut rng, 2_000_000, Some(remaining))
+                simulator.run_once_limited(&mut rng, 2_000_000, Some(remaining), cancel)
             }
-            None => simulator.run_once(&mut rng, 2_000_000),
+            None => simulator.run_once_limited(&mut rng, 2_000_000, None, cancel),
         };
         if let Some(remaining) = remaining_attempts {
             let capped = remaining.min(u32::MAX as u64) as u32;
@@ -1354,31 +1428,29 @@ pub fn simulate_build_with_limit(
             accumulate(&mut success_currency, &outcome.currency);
         }
         if let Some(callback) = progress.as_mut() {
-            let done = match limit {
-                BuildSimLimit::Runs(_) => completed_runs,
-                BuildSimLimit::Items(_) => successes.min(limit_value),
-                BuildSimLimit::Attempts(_) => total_attempts.min(limit_value),
-            };
-            if done > 0 && (done.is_multiple_of(progress_step) || done >= limit_value) {
-                callback(done, limit_value);
-            }
+            callback(&BuildSimProgress {
+                completed_runs,
+                total_attempts,
+                successes,
+                total_cost,
+                total_currency: &total_currency,
+                step_actions: &step_actions,
+                step_accepts: &step_accepts,
+            });
+        }
+        if outcome.cancelled {
+            cancelled = true;
+            break;
         }
     }
 
     if completed_runs == 0 {
+        if cancelled {
+            return Err(SimError::Cancelled);
+        }
         return Err(SimError::Invalid(
             "attempt budget exhausted before the first run completed".to_string(),
         ));
-    }
-    if truncated {
-        if let Some(callback) = progress.as_mut() {
-            let done = match limit {
-                BuildSimLimit::Runs(_) => completed_runs,
-                BuildSimLimit::Items(_) => successes.min(limit_value),
-                BuildSimLimit::Attempts(_) => total_attempts.min(limit_value),
-            };
-            callback(done, limit_value);
-        }
     }
 
     success_attempts.sort_unstable();
@@ -1428,6 +1500,7 @@ pub fn simulate_build_with_limit(
         runs: limit_value,
         completed_runs,
         truncated,
+        cancelled,
         attempt_budget,
         total_attempts,
         successes,
@@ -1764,6 +1837,80 @@ mod tests {
         assert!(report.successes > 0);
         assert!(report.steps[0].p_success.unwrap_or(0.0) > 0.0);
         assert!(report.steps[0].confidence_attempts.is_some());
+    }
+
+    #[test]
+    fn build_streaming_cancels_before_first_run() {
+        let cancel = AtomicBool::new(true);
+        let result = simulate_build_streaming(
+            &data(),
+            build_plan(),
+            BuildSimLimit::Runs(10),
+            7,
+            None,
+            Some(&cancel),
+            None,
+        );
+        assert!(matches!(result, Err(SimError::Cancelled)));
+    }
+
+    #[test]
+    fn build_streaming_cancels_after_first_progress() {
+        let cancel = AtomicBool::new(false);
+        let mut calls = 0;
+        let mut progress = |_progress: &BuildSimProgress<'_>| {
+            calls += 1;
+            cancel.store(true, Ordering::Relaxed);
+        };
+        let report = simulate_build_streaming(
+            &data(),
+            build_plan(),
+            BuildSimLimit::Runs(100),
+            7,
+            None,
+            Some(&cancel),
+            Some(&mut progress),
+        )
+        .unwrap();
+        assert!(report.cancelled);
+        assert_eq!(calls, 1);
+        assert_eq!(report.completed_runs, 1);
+    }
+
+    #[test]
+    fn run_once_limited_reports_cancellation() {
+        let simulator = BuildSimulator::new(&data(), build_plan()).unwrap();
+        let cancel = AtomicBool::new(true);
+        let outcome = simulator.run_once_limited(&mut Rng::new(7), 1_000, None, Some(&cancel));
+        assert!(outcome.cancelled);
+        assert_eq!(outcome.attempts, 0);
+    }
+
+    #[test]
+    fn build_streaming_progress_is_monotonic() {
+        let mut last_runs = 0;
+        let mut last_attempts = 0;
+        let mut seen = false;
+        let mut progress = |snapshot: &BuildSimProgress<'_>| {
+            assert!(snapshot.completed_runs >= last_runs);
+            assert!(snapshot.total_attempts >= last_attempts);
+            assert_eq!(snapshot.step_actions.len(), snapshot.step_accepts.len());
+            last_runs = snapshot.completed_runs;
+            last_attempts = snapshot.total_attempts;
+            seen = true;
+        };
+        simulate_build_streaming(
+            &data(),
+            build_plan(),
+            BuildSimLimit::Runs(10),
+            7,
+            None,
+            None,
+            Some(&mut progress),
+        )
+        .unwrap();
+        assert!(seen);
+        assert!(last_runs > 0);
     }
 
     #[test]
