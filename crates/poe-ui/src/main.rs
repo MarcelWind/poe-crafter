@@ -10,15 +10,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use poe_craft::{
-    analytic_estimates, is_supported_base, simulate, simulate_build, AugmentMode, BaseSpec,
-    BuildOptions, BuildPlan, Costs, Goal, OnFail, PlanFile, PlanStep, Pool, PoolMod, Requirement,
-    Simulator, Slot, StartRarity, StepAction,
+    analytic_estimates, is_supported_base, simulate_build_with_limit, AugmentMode, BaseSpec,
+    BuildOptions, BuildPlan, BuildSimLimit, Costs, Goal, OnFail, PlanFile, PlanStep, Pool, PoolMod,
+    Requirement, Slot, StartRarity, StepAction,
 };
 use poe_data::{load_cache, BaseItem, PobData};
 use poe_input::{
     currency_tab_slots, currency_tab_supported_defaults, global_cursor_position, resolve_relative,
-    AppConfig, Calibration, CapturedImage, CurrencyLayout, GridConfig, ImageGuard, ItemConfig,
-    ItemSource, NormPoint, NormRect, Shortcut, TabConfig, TabLayout, Win32Game, Win32GameIo,
+    AppConfig, Calibration, CapturedImage, CostConfig, CurrencyLayout, GridConfig, ImageGuard,
+    ItemConfig, ItemSource, NormPoint, NormRect, Shortcut, TabConfig, TabLayout, Win32Game,
+    Win32GameIo,
 };
 
 const DISPLAY_TEXTURE_MAX_SIDE: u32 = 2048;
@@ -180,7 +181,9 @@ struct PoEApp {
     max_seconds: u64,
     max_cost: String,
     runs: u64,
+    items_mode: bool,
     seed: u64,
+    seed_enabled: bool,
     dry_run: bool,
     once: bool,
     verify_currency: bool,
@@ -229,7 +232,9 @@ impl PoEApp {
             max_seconds: 3_600,
             max_cost: String::new(),
             runs: 1_000,
+            items_mode: false,
             seed: 42,
+            seed_enabled: false,
             dry_run: true,
             once: false,
             verify_currency: true,
@@ -322,11 +327,10 @@ impl PoEApp {
         let path = self.config_path();
         match self.config.save(&path) {
             Ok(()) => {
-                self.status = format!("Saved hotkey config {}", path.display());
-                self.restart_start_monitor();
+                self.status = format!("Saved config {}", path.display());
             }
             Err(error) => {
-                self.status = format!("Hotkey config error: {error}");
+                self.status = format!("Config error: {error}");
             }
         }
     }
@@ -1910,27 +1914,51 @@ impl PoEApp {
     }
 
     fn start_validate(&mut self) {
+        let Some(builder) = self.builder.as_ref() else {
+            self.plan_output = "Open the Plan tab and load a plan first.".to_string();
+            return;
+        };
+        let data = builder.data.clone();
+        let plan = builder.plan.clone();
         self.busy = true;
         self.plan_output = "Validating...".to_string();
         let sender = self.sender.clone();
-        let cache = self.cache();
-        let plan = self.plan_path();
         thread::spawn(move || {
-            let result = validate_plan(&cache, &plan);
+            let result = validate_build_plan(&data, &plan);
             let _ = sender.send(WorkerMessage::PlanValidated(result));
         });
     }
 
     fn start_simulation(&mut self) {
-        let runs = self.runs.max(1);
-        let seed = self.seed;
+        let cost_config = self.config.costs.clone();
+        let Some(builder) = self.builder.as_ref() else {
+            self.plan_output = "Open the Plan tab and load a plan first.".to_string();
+            return;
+        };
+        let data = builder.data.clone();
+        let mut plan = builder.plan.clone();
+        plan.options.compute_costs = cost_config.compute_costs;
+        plan.costs = costs_from_config(&cost_config);
+        let count = self.runs.max(1);
+        let limit = if self.items_mode {
+            BuildSimLimit::Items(count)
+        } else {
+            BuildSimLimit::Attempts(count)
+        };
+        let seed = if self.seed_enabled {
+            self.seed
+        } else {
+            random_seed()
+        };
         self.busy = true;
-        self.plan_output = format!("Simulating {runs} runs...");
+        self.plan_output = match limit {
+            BuildSimLimit::Items(_) => format!("Simulating up to {count} items..."),
+            BuildSimLimit::Attempts(_) => format!("Simulating up to {count} attempts..."),
+            BuildSimLimit::Runs(_) => format!("Simulating {count} runs..."),
+        };
         let sender = self.sender.clone();
-        let cache = self.cache();
-        let plan = self.plan_path();
         thread::spawn(move || {
-            let result = run_simulation(&cache, &plan, runs, seed);
+            let result = simulate_build_plan(&data, plan, limit, seed);
             let _ = sender.send(WorkerMessage::Simulated(result));
         });
     }
@@ -2031,6 +2059,88 @@ impl PoEApp {
         }
         self.status = "Stop requested. Releasing held currency...".to_string();
     }
+}
+
+fn random_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(42)
+        ^ (std::process::id() as u64)
+}
+
+fn currency_cost_mut(costs: &mut CostConfig, currency: Currency) -> Option<&mut f64> {
+    match currency {
+        Currency::Transmute => Some(&mut costs.transmute),
+        Currency::Alt => Some(&mut costs.alt),
+        Currency::Aug => Some(&mut costs.aug),
+        Currency::Regal => Some(&mut costs.regal),
+        Currency::Alch => Some(&mut costs.alch),
+        Currency::Scour => Some(&mut costs.scour),
+        Currency::Chaos => None,
+    }
+}
+
+fn costs_from_config(config: &CostConfig) -> Costs {
+    Costs {
+        transmute: config.transmute,
+        alt: config.alt,
+        aug: config.aug,
+        regal: config.regal,
+        alch: config.alch,
+        scour: config.scour,
+        chaos: 0.0,
+    }
+}
+
+fn price_table_ui(ui: &mut egui::Ui, costs: &mut CostConfig, currency_per_chaos: bool) -> bool {
+    let mut changed = false;
+    egui::Grid::new("simulate_cost_prices")
+        .num_columns(2)
+        .spacing([8.0, 4.0])
+        .show(ui, |ui| {
+            for currency in Currency::ALL {
+                let Some(chaos_per_unit) = currency_cost_mut(costs, currency) else {
+                    continue;
+                };
+                ui.label(currency.label());
+                if currency_per_chaos {
+                    let mut per_chaos = if *chaos_per_unit > 0.0 {
+                        1.0 / *chaos_per_unit
+                    } else {
+                        0.0
+                    };
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut per_chaos)
+                                .range(0.0..=1_000_000.0)
+                                .speed(0.1)
+                                .suffix(format!(" {}/chaos", currency.key())),
+                        )
+                        .changed()
+                    {
+                        *chaos_per_unit = if per_chaos > 0.0 {
+                            1.0 / per_chaos
+                        } else {
+                            0.0
+                        };
+                        changed = true;
+                    }
+                } else if ui
+                    .add(
+                        egui::DragValue::new(chaos_per_unit)
+                            .range(0.0..=1_000_000.0)
+                            .speed(0.01)
+                            .suffix(" chaos"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.end_row();
+            }
+        });
+    changed
 }
 
 fn tab_menu_ui(ui: &mut egui::Ui, tab: &mut Tab) {
@@ -2206,25 +2316,71 @@ impl PoEApp {
             builder.simulation_options_ui(ui);
         }
         ui.separator();
-        path_row(
-            ui,
-            "Data cache",
-            &mut self.cache_path,
-            PathKind::File,
-            "target",
-        );
+        let mut costs_changed = false;
+        if ui
+            .checkbox(&mut self.config.costs.compute_costs, "Compute Costs")
+            .changed()
+        {
+            costs_changed = true;
+        }
+        if self.config.costs.compute_costs {
+            ui.horizontal(|ui| {
+                ui.label("Prices");
+                costs_changed |= ui
+                    .selectable_value(
+                        &mut self.config.cost_currency_per_chaos,
+                        false,
+                        "chaos / currency",
+                    )
+                    .changed();
+                costs_changed |= ui
+                    .selectable_value(
+                        &mut self.config.cost_currency_per_chaos,
+                        true,
+                        "currency / chaos",
+                    )
+                    .changed();
+            });
+            let currency_per_chaos = self.config.cost_currency_per_chaos;
+            costs_changed |= price_table_ui(ui, &mut self.config.costs, currency_per_chaos);
+        }
+        if costs_changed {
+            self.save_config();
+        }
+        ui.separator();
+        let mut simulate = false;
+        let mut validate = false;
         ui.horizontal(|ui| {
-            if ui.button("Validate").clicked() {
-                self.start_validate();
-            }
-            ui.label("Runs");
-            ui.add(egui::DragValue::new(&mut self.runs).range(1..=1_000_000));
-            ui.label("Seed");
-            ui.add(egui::DragValue::new(&mut self.seed));
             if ui.button("Simulate").clicked() {
-                self.start_simulation();
+                simulate = true;
+            }
+            if ui.button("Validate").clicked() {
+                validate = true;
             }
         });
+        if let Some(builder) = self.builder.as_mut() {
+            ui.horizontal(|ui| {
+                let count_label = if self.items_mode { "Items" } else { "Attempts" };
+                ui.checkbox(&mut self.items_mode, count_label);
+                ui.add(egui::DragValue::new(&mut self.runs).range(1..=1_000_000));
+                ui.label("Confidence");
+                ui.add(
+                    egui::DragValue::new(&mut builder.plan.options.confidence)
+                        .range(0.01..=0.999)
+                        .speed(0.005),
+                );
+                ui.checkbox(&mut self.seed_enabled, "Seed");
+                if self.seed_enabled {
+                    ui.add(egui::DragValue::new(&mut self.seed));
+                }
+            });
+        }
+        if validate {
+            self.start_validate();
+        }
+        if simulate {
+            self.start_simulation();
+        }
         ui.separator();
         output(ui, &self.plan_output);
     }
@@ -2258,6 +2414,7 @@ impl PoEApp {
         }
         if hotkeys_changed {
             self.save_config();
+            self.restart_start_monitor();
         }
         if let Err(error) = self.config.hotkeys.parse() {
             ui.colored_label(egui::Color32::RED, error.to_string());
@@ -3657,29 +3814,6 @@ impl BuilderState {
                     ui.selectable_value(&mut self.plan.start, StartRarity::Magic, "magic");
                     ui.selectable_value(&mut self.plan.start, StartRarity::Rare, "rare");
                 });
-            ui.label("Confidence");
-            ui.add(
-                egui::DragValue::new(&mut self.plan.options.confidence)
-                    .range(0.01..=0.999)
-                    .speed(0.005),
-            );
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Costs");
-            ui.label("alt");
-            ui.add(egui::DragValue::new(&mut self.plan.costs.alt).speed(0.01));
-            ui.label("aug");
-            ui.add(egui::DragValue::new(&mut self.plan.costs.aug).speed(0.01));
-            ui.label("regal");
-            ui.add(egui::DragValue::new(&mut self.plan.costs.regal).speed(0.01));
-            ui.label("alch");
-            ui.add(egui::DragValue::new(&mut self.plan.costs.alch).speed(0.01));
-            ui.label("scour");
-            ui.add(egui::DragValue::new(&mut self.plan.costs.scour).speed(0.01));
-            ui.label("chaos");
-            ui.add(egui::DragValue::new(&mut self.plan.costs.chaos).speed(0.01));
-            ui.label("transmute");
-            ui.add(egui::DragValue::new(&mut self.plan.costs.transmute).speed(0.01));
         });
     }
 
@@ -4325,142 +4459,114 @@ fn load_ui_data(cache: &Path) -> Result<PobData, String> {
     load_cache(cache).map_err(|error| error.to_string())
 }
 
-fn validate_plan(cache: &Path, plan: &Path) -> Result<String, String> {
-    let data = load_ui_data(cache)?;
-    let plan = PlanFile::load(plan).map_err(|error| error.to_string())?;
-    match plan {
-        PlanFile::Legacy(plan) => {
-            let simulator = Simulator::new(&data, plan).map_err(|error| error.to_string())?;
-            let pool = &simulator.pool;
-            Ok(format!(
-                "Plan: {}\nBase: {}\nItem level: {}\nTags: {}\nPool: {} prefixes, {} suffixes\nGoal: {} required, {} weighted, min score {}\nStrategy: {:?}\nPlan is valid.\n",
-                simulator.plan.name,
-                pool.base_label,
-                pool.item_level,
-                pool.base_tags.join(", "),
-                pool.prefixes.len(),
-                pool.suffixes.len(),
-                simulator.plan.goal.required.len(),
-                simulator.plan.goal.weighted.len(),
-                simulator.plan.goal.min_score,
-                simulator.plan.strategy.method
-            ))
-        }
-        PlanFile::Steps(plan) => {
-            let summary = plan.validate(&data).map_err(|error| error.to_string())?;
-            let pool = plan.pool(&data).map_err(|error| error.to_string())?;
-            let mut out = format!(
-                "Plan: {}\nBase: {}\nItem level: {}\nUnrestricted: {}\nTags: {}\nPool: {} prefixes, {} suffixes\nSteps: {}\n",
-                plan.name,
-                summary.base,
-                summary.item_level,
-                plan.base.unrestricted,
-                summary.base_tags.join(", "),
-                summary.prefixes,
-                summary.suffixes,
-                summary.steps
-            );
-            for (index, step) in plan.steps.iter().enumerate() {
-                out.push_str(&format!(
-                    "  {}. {} ({}) on_fail {:?}\n",
-                    index + 1,
-                    step.name,
-                    step.action.label(),
-                    step.on_fail
-                ));
-            }
-            for (index, estimate) in analytic_estimates(&plan, &pool).into_iter().enumerate() {
-                if let Some(estimate) = estimate {
-                    out.push_str(&format!(
-                        "  p{}: {:.4}% | expected {} | confidence {}\n",
-                        index + 1,
-                        estimate.p_success.unwrap_or(0.0) * 100.0,
-                        estimate
-                            .expected_attempts
-                            .map(|value| format!("{value:.2}"))
-                            .unwrap_or_else(|| "-".to_string()),
-                        estimate
-                            .confidence_attempts
-                            .map(|value| value.to_string())
-                            .unwrap_or_else(|| "-".to_string())
-                    ));
-                }
-            }
-            out.push_str("Plan is valid.\n");
-            Ok(out)
+fn validate_build_plan(data: &PobData, plan: &BuildPlan) -> Result<String, String> {
+    let summary = plan.validate(data).map_err(|error| error.to_string())?;
+    let pool = plan.pool(data).map_err(|error| error.to_string())?;
+    let mut out = format!(
+        "Plan: {}\nBase: {}\nItem level: {}\nUnrestricted: {}\nTags: {}\nPool: {} prefixes, {} suffixes\nSteps: {}\n",
+        plan.name,
+        summary.base,
+        summary.item_level,
+        plan.base.unrestricted,
+        summary.base_tags.join(", "),
+        summary.prefixes,
+        summary.suffixes,
+        summary.steps
+    );
+    for (index, step) in plan.steps.iter().enumerate() {
+        out.push_str(&format!(
+            "  {}. {} ({}) on_fail {:?}\n",
+            index + 1,
+            step.name,
+            step.action.label(),
+            step.on_fail
+        ));
+    }
+    for (index, estimate) in analytic_estimates(plan, &pool).into_iter().enumerate() {
+        if let Some(estimate) = estimate {
+            out.push_str(&format!(
+                "  p{}: {:.4}% | expected {} | confidence {}\n",
+                index + 1,
+                estimate.p_success.unwrap_or(0.0) * 100.0,
+                estimate
+                    .expected_attempts
+                    .map(|value| format!("{value:.2}"))
+                    .unwrap_or_else(|| "-".to_string()),
+                estimate
+                    .confidence_attempts
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "-".to_string())
+            ));
         }
     }
+    out.push_str("Plan is valid.\n");
+    Ok(out)
 }
 
-fn run_simulation(cache: &Path, plan: &Path, runs: u64, seed: u64) -> Result<String, String> {
-    let data = load_ui_data(cache)?;
-    let plan = PlanFile::load(plan).map_err(|error| error.to_string())?;
-    match plan {
-        PlanFile::Legacy(plan) => {
-            let report = simulate(&data, plan, runs, seed).map_err(|error| error.to_string())?;
-            let mut out = format!(
-                "Plan: {}\nRuns: {} completed / {} requested (seed {})\nSuccess: {:.2}% ({}/{})\nAttempts: mean {:.2}\nCost: mean {:.3}\n",
-                report.plan_name,
-                report.completed_runs,
-                report.runs,
-                report.seed,
-                report.success_rate * 100.0,
-                report.successes,
-                report.completed_runs,
-                report.mean_attempts,
-                report.mean_cost
-            );
-            if report.truncated {
-                out.push_str("Stopped at the attempt budget.\n");
-            }
-            out.push_str(&format!(
-                "Currency/run: {}\nFailures: max attempts {}, no mods {}\n",
-                format_currency_map(&report.mean_currency),
-                report.max_attempts_reached,
-                report.failed_no_mods
-            ));
-            Ok(out)
-        }
-        PlanFile::Steps(plan) => {
-            let report = simulate_build(&data, plan, runs, seed, None, None)
-                .map_err(|error| error.to_string())?;
-            let mut out = format!(
-                "Plan: {}\nRuns: {} completed / {} requested (seed {})\nSuccess: {:.2}% ({}/{})\nAttempts: mean {:.2}\nCost: mean {:.3}\nCurrency/run: {}\n",
-                report.plan_name,
-                report.completed_runs,
-                report.runs,
-                report.seed,
-                report.success_rate * 100.0,
-                report.successes,
-                report.completed_runs,
-                report.mean_attempts,
-                report.mean_cost,
-                format_currency_map(&report.mean_currency)
-            );
-            if report.truncated {
-                out.push_str("Stopped at the attempt budget.\n");
-            }
-            out.push_str("Steps:\n");
-            for step in &report.steps {
-                out.push_str(&format!(
-                    "  {}: p={} expected {} confidence {} | actions {} accepts {}\n",
-                    step.step_index + 1,
-                    step.p_success
-                        .map(|value| format!("{:.4}%", value * 100.0))
-                        .unwrap_or_else(|| "-".to_string()),
-                    step.expected_attempts
-                        .map(|value| format!("{value:.2}"))
-                        .unwrap_or_else(|| "-".to_string()),
-                    step.confidence_attempts
-                        .map(|value| value.to_string())
-                        .unwrap_or_else(|| "-".to_string()),
-                    step.actions,
-                    step.accepts
-                ));
-            }
-            Ok(out)
-        }
+fn simulate_build_plan(
+    data: &PobData,
+    plan: BuildPlan,
+    limit: BuildSimLimit,
+    seed: u64,
+) -> Result<String, String> {
+    let compute_costs = plan.options.compute_costs;
+    let report = simulate_build_with_limit(data, plan, limit, seed, None, None)
+        .map_err(|error| error.to_string())?;
+    let mut out = format!("Plan: {}\nSeed: {}\n", report.plan_name, report.seed);
+    match report.limit {
+        BuildSimLimit::Runs(requested) => out.push_str(&format!(
+            "Runs: {} completed / {requested} requested\n",
+            report.completed_runs
+        )),
+        BuildSimLimit::Items(target) => out.push_str(&format!(
+            "Items: {} succeeded / {target} target ({} runs)\n",
+            report.successes, report.completed_runs
+        )),
+        BuildSimLimit::Attempts(target) => out.push_str(&format!(
+            "Attempts: {} / {target} target ({} runs)\n",
+            report.total_attempts, report.completed_runs
+        )),
     }
+    out.push_str(&format!(
+        "Success rate: {:.4}% ({}/{} attempts)\nAttempts: mean {:.2}\n",
+        if report.total_attempts > 0 {
+            report.successes as f64 / report.total_attempts as f64 * 100.0
+        } else {
+            0.0
+        },
+        report.successes,
+        report.total_attempts,
+        report.mean_attempts
+    ));
+    if compute_costs {
+        out.push_str(&format!("Cost: mean {:.3} chaos\n", report.mean_cost));
+    }
+    out.push_str(&format!(
+        "Currency/run: {}\n",
+        format_currency_map(&report.mean_currency)
+    ));
+    if report.truncated {
+        out.push_str("Stopped at the attempt safety cap.\n");
+    }
+    out.push_str("Steps:\n");
+    for step in &report.steps {
+        out.push_str(&format!(
+            "  {}: p={} expected {} confidence {} | actions {} accepts {}\n",
+            step.step_index + 1,
+            step.p_success
+                .map(|value| format!("{:.4}%", value * 100.0))
+                .unwrap_or_else(|| "-".to_string()),
+            step.expected_attempts
+                .map(|value| format!("{value:.2}"))
+                .unwrap_or_else(|| "-".to_string()),
+            step.confidence_attempts
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+            step.actions,
+            step.accepts
+        ));
+    }
+    Ok(out)
 }
 
 fn format_currency_map(map: &std::collections::BTreeMap<String, f64>) -> String {

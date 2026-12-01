@@ -50,6 +50,8 @@ pub struct BuildPlan {
 pub struct BuildOptions {
     #[serde(default = "default_confidence")]
     pub confidence: f64,
+    #[serde(default)]
+    pub compute_costs: bool,
     #[serde(default = "default_magic_weights")]
     pub magic_mod_weights: [f64; 2],
     #[serde(default = "default_rare_weights")]
@@ -60,6 +62,7 @@ impl Default for BuildOptions {
     fn default() -> Self {
         Self {
             confidence: default_confidence(),
+            compute_costs: false,
             magic_mod_weights: default_magic_weights(),
             rare_mod_weights: default_rare_weights(),
         }
@@ -398,7 +401,6 @@ fn validate_costs(costs: &Costs, errors: &mut Vec<String>) {
         ("regal", costs.regal),
         ("alch", costs.alch),
         ("scour", costs.scour),
-        ("chaos", costs.chaos),
     ] {
         if !value.is_finite() || value < 0.0 {
             errors.push(format!("costs.{name} must be finite and >= 0"));

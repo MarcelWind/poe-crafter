@@ -11,7 +11,9 @@ pub use calibration::{
     TabLayout, TARGET_ALCH, TARGET_ALT, TARGET_AUG, TARGET_CHAOS, TARGET_ITEM, TARGET_PANEL,
     TARGET_REGAL, TARGET_SCOUR, TARGET_TRANSMUTE,
 };
-pub use config::{AppConfig, ConfigError, HotkeyConfig, ParsedHotkeys, Shortcut, UpdateConfig};
+pub use config::{
+    AppConfig, ConfigError, CostConfig, HotkeyConfig, ParsedHotkeys, Shortcut, UpdateConfig,
+};
 pub use currency_layout::{
     currency_tab_layout, currency_tab_slots, currency_tab_supported_defaults,
 };

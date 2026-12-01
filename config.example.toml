@@ -1,4 +1,5 @@
 menu_horizontal = false
+cost_currency_per_chaos = false
 
 [hotkeys]
 start = "F9"
@@ -7,3 +8,12 @@ calibrate = "F8"
 
 [update]
 check_on_startup = true
+
+[costs]
+compute_costs = false
+transmute = 0.0
+alt = 0.0
+aug = 0.0
+regal = 0.0
+alch = 0.0
+scour = 0.0

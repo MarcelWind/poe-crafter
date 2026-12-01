@@ -65,7 +65,7 @@ impl Currency {
             Currency::Regal => costs.regal,
             Currency::Alch => costs.alch,
             Currency::Scour => costs.scour,
-            Currency::Chaos => costs.chaos,
+            Currency::Chaos => 1.0,
         }
     }
 }

@@ -595,13 +595,12 @@ fn print_plan_summary(plan: &Plan, pool: &Pool) {
         plan.strategy.start
     );
     println!(
-        "Costs: alt {:.3}, aug {:.3}, regal {:.3}, alch {:.3}, scour {:.3}, chaos {:.3}, transmute {:.3}",
+        "Costs: alt {:.3}, aug {:.3}, regal {:.3}, alch {:.3}, scour {:.3}, transmute {:.3}",
         plan.costs.alt,
         plan.costs.aug,
         plan.costs.regal,
         plan.costs.alch,
         plan.costs.scour,
-        plan.costs.chaos,
         plan.costs.transmute
     );
 }

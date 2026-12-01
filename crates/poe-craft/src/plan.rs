@@ -203,7 +203,8 @@ pub struct Costs {
     pub alch: f64,
     #[serde(default)]
     pub scour: f64,
-    #[serde(default)]
+    /// Legacy field retained for deserializing old plans. Chaos is always 1:1.
+    #[serde(default, skip_serializing)]
     pub chaos: f64,
 }
 
@@ -463,7 +464,6 @@ impl Plan {
             ("regal", self.costs.regal),
             ("alch", self.costs.alch),
             ("scour", self.costs.scour),
-            ("chaos", self.costs.chaos),
         ];
         for (name, value) in values {
             if !value.is_finite() || value < 0.0 {

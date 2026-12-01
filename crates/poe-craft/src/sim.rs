@@ -18,6 +18,9 @@ use crate::probability::{
 use crate::state::{CraftRarity, ItemState, StateMod};
 use poe_timing::Rng;
 
+/// Safety cap for item-target simulations so a very unlikely plan cannot run forever.
+const ITEM_SIM_ATTEMPT_BUDGET: u64 = 1_000_000;
+
 #[derive(Debug, Error)]
 pub enum SimError {
     #[error(transparent)]
@@ -47,7 +50,7 @@ impl CurrencyCounts {
             + self.regal as f64 * costs.regal
             + self.alch as f64 * costs.alch
             + self.scour as f64 * costs.scour
-            + self.chaos as f64 * costs.chaos
+            + self.chaos as f64
     }
 
     pub fn to_map(&self) -> BTreeMap<String, f64> {
@@ -570,6 +573,15 @@ impl BuildSimulator {
     }
 
     pub fn run_once(&self, rng: &mut Rng, max_actions: u32) -> BuildRunOutcome {
+        self.run_once_limited(rng, max_actions, None)
+    }
+
+    pub fn run_once_limited(
+        &self,
+        rng: &mut Rng,
+        max_actions: u32,
+        max_attempts: Option<u32>,
+    ) -> BuildRunOutcome {
         let mut state = self.initial_state(rng);
         let mut runner = StepRunner::new();
         let mut currency = CurrencyCounts::default();
@@ -590,6 +602,15 @@ impl BuildSimulator {
                 };
             }
             if runner.failed.is_some() {
+                return BuildRunOutcome {
+                    success: false,
+                    attempts,
+                    currency,
+                    step_actions,
+                    step_accepts,
+                };
+            }
+            if max_attempts.is_some_and(|limit| attempts >= limit) {
                 return BuildRunOutcome {
                     success: false,
                     attempts,
@@ -1149,12 +1170,20 @@ pub fn simulate_with_options(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum BuildSimLimit {
+    Runs(u64),
+    Items(u64),
+    Attempts(u64),
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildSimulationReport {
     pub plan_name: String,
     pub base: String,
     pub item_level: u32,
     pub seed: u64,
+    pub limit: BuildSimLimit,
     pub runs: u64,
     pub completed_runs: u64,
     pub truncated: bool,
@@ -1177,10 +1206,35 @@ pub fn simulate_build(
     runs: u64,
     seed: u64,
     max_total_attempts: Option<u64>,
+    progress: Option<&mut dyn FnMut(u64, u64)>,
+) -> Result<BuildSimulationReport, SimError> {
+    simulate_build_with_limit(
+        data,
+        plan,
+        BuildSimLimit::Runs(runs),
+        seed,
+        max_total_attempts,
+        progress,
+    )
+}
+
+pub fn simulate_build_with_limit(
+    data: &PobData,
+    plan: BuildPlan,
+    limit: BuildSimLimit,
+    seed: u64,
+    max_total_attempts: Option<u64>,
     mut progress: Option<&mut dyn FnMut(u64, u64)>,
 ) -> Result<BuildSimulationReport, SimError> {
-    if runs == 0 {
-        return Err(SimError::Invalid("runs must be > 0".to_string()));
+    let limit_value = match limit {
+        BuildSimLimit::Runs(value)
+        | BuildSimLimit::Items(value)
+        | BuildSimLimit::Attempts(value) => value,
+    };
+    if limit_value == 0 {
+        return Err(SimError::Invalid(
+            "simulation limit must be > 0".to_string(),
+        ));
     }
     if max_total_attempts == Some(0) {
         return Err(SimError::Invalid(
@@ -1188,7 +1242,12 @@ pub fn simulate_build(
         ));
     }
     let confidence = plan.options.confidence;
-    let costs = plan.costs;
+    let compute_costs = plan.options.compute_costs;
+    let costs = if compute_costs {
+        plan.costs
+    } else {
+        Costs::default()
+    };
     let simulator = BuildSimulator::new(data, plan)?;
     let plan_name = simulator.plan.name.clone();
     let base = simulator.pool.base_label.clone();
@@ -1211,16 +1270,64 @@ pub fn simulate_build(
     let mut success_attempts = Vec::new();
     let mut success_cost = 0.0;
     let mut success_currency = CurrencyCounts::default();
-    let progress_step = (runs / 10).max(1);
+    let (run_limit, item_target, attempt_target, attempt_budget) = match limit {
+        BuildSimLimit::Runs(runs) => (Some(runs), None, None, max_total_attempts),
+        BuildSimLimit::Items(items) => (
+            None,
+            Some(items),
+            None,
+            max_total_attempts.or(Some(ITEM_SIM_ATTEMPT_BUDGET)),
+        ),
+        BuildSimLimit::Attempts(attempts) => (Some(attempts), None, Some(attempts), Some(attempts)),
+    };
+    let progress_step = (limit_value / 10).max(1);
+    let attempt_stop = match limit {
+        BuildSimLimit::Attempts(_) => attempt_target,
+        _ => attempt_budget,
+    };
 
-    for _ in 0..runs {
-        if let Some(budget) = max_total_attempts {
+    loop {
+        if let Some(target) = item_target {
+            if successes >= target {
+                break;
+            }
+        }
+        if let Some(target) = attempt_target {
+            if total_attempts >= target {
+                break;
+            }
+        }
+        if let Some(limit) = run_limit {
+            if completed_runs >= limit {
+                break;
+            }
+        }
+        if let Some(budget) = attempt_budget {
             if total_attempts >= budget {
                 truncated = true;
                 break;
             }
         }
-        let outcome = simulator.run_once(&mut rng, 2_000_000);
+        let remaining_attempts = attempt_stop.map(|stop| stop.saturating_sub(total_attempts));
+        if remaining_attempts == Some(0) {
+            if !matches!(limit, BuildSimLimit::Attempts(_)) {
+                truncated = true;
+            }
+            break;
+        }
+        let outcome = match remaining_attempts {
+            Some(remaining) => {
+                let remaining = remaining.min(u32::MAX as u64) as u32;
+                simulator.run_once_limited(&mut rng, 2_000_000, Some(remaining))
+            }
+            None => simulator.run_once(&mut rng, 2_000_000),
+        };
+        if let Some(remaining) = remaining_attempts {
+            let capped = remaining.min(u32::MAX as u64) as u32;
+            if outcome.attempts >= capped && !matches!(limit, BuildSimLimit::Attempts(_)) {
+                truncated = true;
+            }
+        }
         completed_runs += 1;
         total_attempts += outcome.attempts as u64;
         total_cost += outcome.currency.cost(&costs);
@@ -1242,8 +1349,13 @@ pub fn simulate_build(
             accumulate(&mut success_currency, &outcome.currency);
         }
         if let Some(callback) = progress.as_mut() {
-            if completed_runs.is_multiple_of(progress_step) || completed_runs == runs {
-                callback(completed_runs, runs);
+            let done = match limit {
+                BuildSimLimit::Runs(_) => completed_runs,
+                BuildSimLimit::Items(_) => successes.min(limit_value),
+                BuildSimLimit::Attempts(_) => total_attempts.min(limit_value),
+            };
+            if done > 0 && (done.is_multiple_of(progress_step) || done >= limit_value) {
+                callback(done, limit_value);
             }
         }
     }
@@ -1255,7 +1367,12 @@ pub fn simulate_build(
     }
     if truncated {
         if let Some(callback) = progress.as_mut() {
-            callback(completed_runs, runs);
+            let done = match limit {
+                BuildSimLimit::Runs(_) => completed_runs,
+                BuildSimLimit::Items(_) => successes.min(limit_value),
+                BuildSimLimit::Attempts(_) => total_attempts.min(limit_value),
+            };
+            callback(done, limit_value);
         }
     }
 
@@ -1302,10 +1419,11 @@ pub fn simulate_build(
         base,
         item_level,
         seed,
-        runs,
+        limit,
+        runs: limit_value,
         completed_runs,
         truncated,
-        attempt_budget: max_total_attempts,
+        attempt_budget,
         total_attempts,
         successes,
         success_rate: successes as f64 / completed_runs as f64,
@@ -1612,5 +1730,48 @@ mod tests {
         assert!(report.successes > 0);
         assert!(report.steps[0].p_success.unwrap_or(0.0) > 0.0);
         assert!(report.steps[0].confidence_attempts.is_some());
+    }
+
+    #[test]
+    fn build_costs_are_optional() {
+        let mut build = build_plan();
+        build.costs.alt = 1.0;
+        let without_costs = simulate_build(&data(), build.clone(), 100, 7, None, None).unwrap();
+        assert_eq!(without_costs.mean_cost, 0.0);
+
+        build.options.compute_costs = true;
+        let with_costs = simulate_build(&data(), build, 100, 7, None, None).unwrap();
+        assert!(with_costs.mean_cost > 0.0);
+    }
+
+    #[test]
+    fn build_simulation_can_stop_at_item_target() {
+        let report = simulate_build_with_limit(
+            &data(),
+            build_plan(),
+            BuildSimLimit::Items(10),
+            7,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.limit, BuildSimLimit::Items(10));
+        assert_eq!(report.successes, 10);
+        assert!(!report.truncated);
+    }
+
+    #[test]
+    fn build_simulation_can_stop_at_attempt_target() {
+        let report = simulate_build_with_limit(
+            &data(),
+            build_plan(),
+            BuildSimLimit::Attempts(100),
+            7,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.limit, BuildSimLimit::Attempts(100));
+        assert_eq!(report.total_attempts, 100);
     }
 }

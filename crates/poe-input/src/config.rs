@@ -198,6 +198,18 @@ fn default_true() -> bool {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CostConfig {
+    pub compute_costs: bool,
+    pub transmute: f64,
+    pub alt: f64,
+    pub aug: f64,
+    pub regal: f64,
+    pub alch: f64,
+    pub scour: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AppConfig {
     #[serde(default)]
@@ -206,6 +218,10 @@ pub struct AppConfig {
     pub update: UpdateConfig,
     #[serde(default)]
     pub menu_horizontal: bool,
+    #[serde(default)]
+    pub cost_currency_per_chaos: bool,
+    #[serde(default)]
+    pub costs: CostConfig,
 }
 
 impl AppConfig {
@@ -288,6 +304,9 @@ mod tests {
         assert_eq!(decoded.hotkeys.calibrate, "F8");
         assert!(decoded.update.check_on_startup);
         assert!(!decoded.menu_horizontal);
+        assert!(!decoded.cost_currency_per_chaos);
+        assert!(!decoded.costs.compute_costs);
+        assert_eq!(decoded.costs.alt, 0.0);
     }
 
     #[test]
