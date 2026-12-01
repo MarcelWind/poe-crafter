@@ -1510,12 +1510,13 @@ fn print_delays(delays: &DelaySettings, path: &Path) {
     } else {
         println!("Delays: built-in defaults (create {})", path.display());
     }
+    let (min, max) = delays.action.bounds();
     println!(
-        "  action     {:.0}ms +/- {:.0}ms (clamped {}..={}ms)",
+        "  action     {:.0}ms +/- {:.0}ms ({}..={}ms)",
         delays.action.mean_ms,
         delays.action.deviation_ms,
-        delays.action.min_ms,
-        delays.action.max_ms
+        min.round(),
+        max.round()
     );
 }
 

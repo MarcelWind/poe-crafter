@@ -159,6 +159,7 @@ struct PoEApp {
     log_dir: String,
     config_path: String,
     config: AppConfig,
+    delays: DelaySettings,
     item_path: String,
     item_text: String,
     calibration: Option<Calibration>,
@@ -208,6 +209,7 @@ impl PoEApp {
             log_dir: "logs".to_string(),
             config_path: "config.toml".to_string(),
             config: AppConfig::default(),
+            delays: DelaySettings::default(),
             item_path: String::new(),
             item_text: String::new(),
             calibration: None,
@@ -244,6 +246,7 @@ impl PoEApp {
         };
         app.reload_calibration();
         app.reload_config();
+        app.reload_delays();
         app.restart_start_monitor();
         if app.config.update.check_on_startup {
             app.start_update_check();
@@ -330,6 +333,25 @@ impl PoEApp {
             Err(error) => {
                 self.status = format!("Hotkey config error: {error}");
             }
+        }
+    }
+
+    fn reload_delays(&mut self) {
+        let path = self.delays_path();
+        match DelaySettings::load_or_default(&path) {
+            Ok(settings) => self.delays = settings,
+            Err(error) => {
+                self.delays = DelaySettings::default();
+                self.status = format!("Timing settings error: {error}");
+            }
+        }
+    }
+
+    fn save_delays(&mut self) {
+        let path = self.delays_path();
+        match self.delays.save(&path) {
+            Ok(()) => self.status = format!("Saved timing settings {}", path.display()),
+            Err(error) => self.status = format!("Timing settings error: {error}"),
         }
     }
 
@@ -2268,70 +2290,111 @@ impl PoEApp {
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
         ui.heading("Settings");
         ui.label("Global keyboard shortcuts. Use names such as F9, F12, Ctrl+C, or Shift+F8.");
-        path_row(
+
+        let mut hotkeys_changed = false;
+        hotkeys_changed |= hotkey_row(
             ui,
-            "Config file",
-            &mut self.config_path,
-            PathKind::File,
-            ".",
+            "Start",
+            &mut self.config.hotkeys.start,
+            "works while the UI is in the background",
         );
-        hotkey_row(ui, "Start", &mut self.config.hotkeys.start);
-        hotkey_row(ui, "Stop", &mut self.config.hotkeys.stop);
-        hotkey_row(ui, "Calibrate", &mut self.config.hotkeys.calibrate);
-        hotkey_row(ui, "Copy item/currency", &mut self.config.hotkeys.copy);
+        hotkeys_changed |= hotkey_row(
+            ui,
+            "Stop",
+            &mut self.config.hotkeys.stop,
+            "requires game focus",
+        );
+        hotkeys_changed |= hotkey_row(
+            ui,
+            "Calibrate",
+            &mut self.config.hotkeys.calibrate,
+            "requires game focus",
+        );
+        hotkeys_changed |= hotkey_row(
+            ui,
+            "Copy item/currency",
+            &mut self.config.hotkeys.copy,
+            "requires game focus",
+        );
+        if ui.button("Defaults").clicked() {
+            self.config.hotkeys = Default::default();
+            hotkeys_changed = true;
+        }
+        if hotkeys_changed {
+            self.save_config();
+        }
+        if let Err(error) = self.config.hotkeys.parse() {
+            ui.colored_label(egui::Color32::RED, error.to_string());
+        }
+
+        ui.separator();
+        ui.label("Random craft timings");
+        let mut timings_changed = false;
         ui.horizontal(|ui| {
-            if ui.button("Save").clicked() {
-                self.save_config();
-            }
-            if ui.button("Reload").clicked() {
-                self.reload_config();
-                self.restart_start_monitor();
-            }
-            if ui.button("Defaults").clicked() {
-                self.config.hotkeys = Default::default();
-                self.status = "Default hotkeys restored (not saved).".to_string();
-                self.restart_start_monitor();
-            }
+            ui.label("Mean");
+            timings_changed |= ui
+                .add(
+                    egui::DragValue::new(&mut self.delays.action.mean_ms)
+                        .range(0.0..=10_000.0)
+                        .speed(1.0)
+                        .suffix(" ms"),
+                )
+                .changed();
+            ui.label("Deviation");
+            timings_changed |= ui
+                .add(
+                    egui::DragValue::new(&mut self.delays.action.deviation_ms)
+                        .range(0.0..=10_000.0)
+                        .speed(1.0)
+                        .suffix(" ms"),
+                )
+                .changed();
+            let (min, max) = self.delays.action.bounds();
+            let mut range = format!("{:.0}-{:.0} ms", min, max);
+            ui.add(
+                egui::TextEdit::singleline(&mut range)
+                    .desired_width(90.0)
+                    .interactive(false),
+            );
         });
-        ui.separator();
-        match self.config.hotkeys.parse() {
-            Ok(_) => {
-                ui.label(format!(
-                    "Start: {} | Stop: {} | Calibrate: {} | Copy: {}",
-                    self.config.hotkeys.start,
-                    self.config.hotkeys.stop,
-                    self.config.hotkeys.calibrate,
-                    self.config.hotkeys.copy
-                ));
-            }
-            Err(error) => {
-                ui.colored_label(egui::Color32::RED, error.to_string());
+        if timings_changed {
+            if let Err(error) = self.delays.validate() {
+                ui.colored_label(
+                    egui::Color32::RED,
+                    format!("Timing settings error: {error}"),
+                );
+            } else {
+                self.save_delays();
             }
         }
-        ui.label(
-            "Start works while the UI is in the background. Keep the game focused when using stop, \
-             calibrate, and copy keys so the game receives them.",
-        );
-        ui.separator();
-        if ui.button("Reload data cache").clicked() {
-            self.builder = None;
-            self.status = "Data cache will reload the next time the Plan tab is shown.".to_string();
-        }
+
         ui.separator();
         ui.label(format!("Application version: {CURRENT_VERSION}"));
-        ui.checkbox(
-            &mut self.config.update.check_on_startup,
-            "Check for updates on startup",
-        );
         if ui
-            .add_enabled(
-                !self.update_busy && !self.busy && !self.running,
-                egui::Button::new("Check for updates"),
+            .checkbox(
+                &mut self.config.update.check_on_startup,
+                "Check for updates on startup",
             )
-            .clicked()
+            .changed()
         {
-            self.start_update_check();
+            self.save_config();
         }
+        ui.horizontal(|ui| {
+            if ui.button("Reload cache").clicked() {
+                self.builder = None;
+                self.status =
+                    "Data cache will reload the next time the Plan tab is shown.".to_string();
+            }
+            if ui
+                .add_enabled(
+                    !self.update_busy && !self.busy && !self.running,
+                    egui::Button::new("Check for updates"),
+                )
+                .clicked()
+            {
+                self.start_update_check();
+            }
+        });
         if !self.update_output.is_empty() {
             ui.separator();
             output(ui, &self.update_output);
@@ -2467,19 +2530,24 @@ enum PathKind {
     Directory,
 }
 
-fn hotkey_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
+fn hotkey_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> bool {
+    let mut changed = false;
     egui::Grid::new(label)
-        .num_columns(2)
+        .num_columns(3)
         .spacing([8.0, 4.0])
         .show(ui, |ui| {
             ui.label(label);
-            ui.add(
-                egui::TextEdit::singleline(value)
-                    .desired_width(160.0)
-                    .font(egui::TextStyle::Monospace),
-            );
+            changed = ui
+                .add(
+                    egui::TextEdit::singleline(value)
+                        .desired_width(160.0)
+                        .font(egui::TextStyle::Monospace),
+                )
+                .changed();
+            ui.small(hint);
             ui.end_row();
         });
+    changed
 }
 
 fn path_row(ui: &mut egui::Ui, label: &str, value: &mut String, kind: PathKind, default_dir: &str) {

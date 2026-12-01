@@ -71,12 +71,9 @@ impl Rng {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DelayProfile {
     pub mean_ms: f64,
     pub deviation_ms: f64,
-    pub min_ms: u64,
-    pub max_ms: u64,
 }
 
 #[derive(Debug, Error)]
@@ -111,25 +108,26 @@ impl DelayProfile {
         Self {
             mean_ms: millis as f64,
             deviation_ms: 0.0,
-            min_ms: millis,
-            max_ms: millis,
         }
     }
 
+    /// Inclusive timing range implied by the mean and deviation.
+    pub fn bounds(&self) -> (f64, f64) {
+        let min = (self.mean_ms - self.deviation_ms).max(0.0);
+        let max = (self.mean_ms + self.deviation_ms).max(min);
+        (min, max)
+    }
+
     pub fn sample(&self, rng: &mut Rng) -> u64 {
+        let (min, max) = self.bounds();
         if self.deviation_ms <= 0.0 {
-            return self
-                .mean_ms
-                .round()
-                .clamp(self.min_ms as f64, self.max_ms as f64) as u64;
+            return self.mean_ms.round().clamp(min, max) as u64;
         }
         let value = rng.normal(self.mean_ms, self.deviation_ms);
         if value.is_finite() {
-            value.round().clamp(self.min_ms as f64, self.max_ms as f64) as u64
+            value.round().clamp(min, max) as u64
         } else {
-            self.mean_ms
-                .round()
-                .clamp(self.min_ms as f64, self.max_ms as f64) as u64
+            self.mean_ms.round().clamp(min, max) as u64
         }
     }
 
@@ -139,19 +137,12 @@ impl DelayProfile {
                 "{name}: mean and deviation must be finite"
             )));
         }
+        if self.mean_ms < 0.0 {
+            return Err(TimingError::Invalid(format!("{name}: mean must be >= 0")));
+        }
         if self.deviation_ms < 0.0 {
             return Err(TimingError::Invalid(format!(
                 "{name}: deviation must be >= 0"
-            )));
-        }
-        if self.min_ms > self.max_ms {
-            return Err(TimingError::Invalid(format!(
-                "{name}: min_ms exceeds max_ms"
-            )));
-        }
-        if self.mean_ms < self.min_ms as f64 || self.mean_ms > self.max_ms as f64 {
-            return Err(TimingError::Invalid(format!(
-                "{name}: mean_ms must be within min_ms..=max_ms"
             )));
         }
         Ok(())
@@ -193,8 +184,6 @@ fn default_action() -> DelayProfile {
     DelayProfile {
         mean_ms: 60.0,
         deviation_ms: 10.0,
-        min_ms: 50,
-        max_ms: 70,
     }
 }
 
@@ -216,9 +205,8 @@ mod tests {
         let profile = DelayProfile {
             mean_ms: 60.0,
             deviation_ms: 10.0,
-            min_ms: 50,
-            max_ms: 70,
         };
+        assert_eq!(profile.bounds(), (50.0, 70.0));
         let mut rng = Rng::new(42);
         let mut total = 0u64;
         for _ in 0..10_000 {
@@ -234,19 +222,23 @@ mod tests {
     fn rejects_invalid_profile() {
         let profile = DelayProfile {
             mean_ms: 60.0,
-            deviation_ms: 10.0,
-            min_ms: 70,
-            max_ms: 50,
+            deviation_ms: -1.0,
         };
         assert!(profile.validate("test").is_err());
     }
 
     #[test]
     fn accepts_integer_toml_numbers() {
-        let profile: DelayProfile =
-            toml::from_str("mean_ms = 60\ndeviation_ms = 10\nmin_ms = 50\nmax_ms = 70\n").unwrap();
+        let profile: DelayProfile = toml::from_str("mean_ms = 60\ndeviation_ms = 10\n").unwrap();
         assert_eq!(profile.mean_ms, 60.0);
         assert_eq!(profile.deviation_ms, 10.0);
+    }
+
+    #[test]
+    fn ignores_legacy_min_and_max_fields() {
+        let profile: DelayProfile =
+            toml::from_str("mean_ms = 60\ndeviation_ms = 10\nmin_ms = 50\nmax_ms = 70\n").unwrap();
+        assert_eq!(profile.bounds(), (50.0, 70.0));
     }
 
     #[test]
@@ -256,8 +248,6 @@ mod tests {
 [action]
 mean_ms = 30.0
 deviation_ms = 5.0
-min_ms = 20
-max_ms = 40
 "#,
         )
         .unwrap();

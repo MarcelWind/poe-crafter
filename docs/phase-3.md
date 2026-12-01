@@ -192,12 +192,11 @@ Copy `delays.example.toml` to `delays.toml` and pass it with
 [action]
 mean_ms = 60
 deviation_ms = 10
-min_ms = 50
-max_ms = 70
 ```
 
-Delay samples are Gaussian and clamped to `min_ms..=max_ms`, so 60ms with 10ms
-deviation stays within 50-70ms. Set `deviation_ms = 0` for a fixed delay.
+Delay samples are Gaussian and clamped to `mean_ms - deviation_ms` ..
+`mean_ms + deviation_ms`, so 60ms with 10ms deviation stays within 50-70ms.
+Set `deviation_ms = 0` for a fixed delay.
 `delays.toml` is local and git-ignored; the example file is tracked.
 
 Small fixed settle times remain around mouse movement, button down/up, key
