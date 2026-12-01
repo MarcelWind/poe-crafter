@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -11,8 +11,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use poe_craft::{
     analytic_estimates, is_supported_base, simulate, simulate_build, AugmentMode, BaseSpec,
-    BuildOptions, BuildPlan, Costs, Goal, OnFail, PlanFile, PlanStep, Pool, Requirement, Simulator,
-    Slot, StartRarity, StepAction, StepEstimate,
+    BuildOptions, BuildPlan, Costs, Goal, OnFail, PlanFile, PlanStep, Pool, PoolMod, Requirement,
+    Simulator, Slot, StartRarity, StepAction, StepEstimate,
 };
 use poe_data::{load_cache, BaseItem, PobData};
 use poe_input::{
@@ -4164,37 +4164,66 @@ impl BuilderState {
         });
         let mut chosen = None;
         if let Some(pool) = &self.pool {
-            let results = pool.search(&self.mod_query, self.mod_slot, 40);
+            let results = pool.search(&self.mod_query, self.mod_slot, usize::MAX);
             if results.is_empty() {
                 ui.label("No eligible mods for the current base/level/influences.");
             }
+
+            struct ModGroup<'a> {
+                key: String,
+                text: String,
+                tiers: Vec<&'a PoolMod>,
+            }
+
+            let mut groups: Vec<ModGroup> = Vec::new();
+            let mut group_index: HashMap<String, usize> = HashMap::new();
+            for entry in results {
+                let text = pool_mod_text(entry);
+                let key = format!("{:?}\u{1f}{}\u{1f}{}", entry.slot, entry.group, text);
+                match group_index.get(&key) {
+                    Some(&index) => groups[index].tiers.push(entry),
+                    None => {
+                        group_index.insert(key.clone(), groups.len());
+                        groups.push(ModGroup {
+                            key,
+                            text,
+                            tiers: vec![entry],
+                        });
+                    }
+                }
+            }
+            for group in &mut groups {
+                group.tiers.sort_by_key(|entry| entry.tier);
+            }
+            groups.sort_by_cached_key(|group| group.text.to_ascii_lowercase());
+
             egui::ScrollArea::vertical()
                 .id_salt("builder_mods")
-                .max_height(220.0)
+                .max_height(280.0)
                 .show(ui, |ui| {
-                    for entry in results {
-                        let stat = entry
-                            .stat_lines
-                            .first()
-                            .map(|line| line.template.as_str())
-                            .unwrap_or("");
-                        let label = format!(
-                            "{} | {:?} | T{} | {}",
-                            entry.group, entry.slot, entry.tier, stat
-                        );
-                        if ui.selectable_label(false, label).clicked() {
-                            chosen = Some(Requirement {
-                                slot: entry.slot,
-                                group: Some(entry.group.clone()),
-                                affix: None,
-                                min_tier: None,
-                                min_value: None,
-                                min_percentile: None,
-                                value_index: 0,
-                                weight: 1,
-                                label: None,
+                    for group in groups.iter().take(50) {
+                        egui::CollapsingHeader::new(group.text.as_str())
+                            .id_salt(("builder_mod_group", group.key.as_str()))
+                            .show(ui, |ui| {
+                                for entry in &group.tiers {
+                                    if ui
+                                        .selectable_label(false, pool_mod_tier_label(entry))
+                                        .clicked()
+                                    {
+                                        chosen = Some(Requirement {
+                                            slot: entry.slot,
+                                            group: Some(entry.group.clone()),
+                                            affix: None,
+                                            min_tier: Some(entry.tier),
+                                            min_value: None,
+                                            min_percentile: None,
+                                            value_index: 0,
+                                            weight: 1,
+                                            label: None,
+                                        });
+                                    }
+                                }
                             });
-                        }
                     }
                 });
         } else {
@@ -4298,6 +4327,66 @@ fn base_key(plan: &BuildPlan) -> String {
         plan.base.unrestricted,
         plan.base.influences
     )
+}
+
+/// Human-readable mod text used as the primary identifier in the mod picker.
+fn pool_mod_text(entry: &PoolMod) -> String {
+    let text = entry
+        .stat_lines
+        .iter()
+        .map(|line| line.template.trim())
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("  /  ");
+    if text.is_empty() {
+        entry.affix.clone()
+    } else {
+        text
+    }
+}
+
+fn format_roll(value: f64) -> String {
+    if (value - value.round()).abs() < f64::EPSILON {
+        format!("{}", value.round() as i64)
+    } else {
+        format!("{value}")
+    }
+}
+
+fn format_roll_range(min: f64, max: f64) -> String {
+    if (min - max).abs() < f64::EPSILON {
+        format_roll(min)
+    } else {
+        format!("{}-{}", format_roll(min), format_roll(max))
+    }
+}
+
+/// Tier row label such as `(25-29) "of Fury" | T3`.
+fn pool_mod_tier_label(entry: &PoolMod) -> String {
+    let mut rolls = Vec::new();
+    for line in &entry.stat_lines {
+        for (min, max) in &line.ranges {
+            rolls.push(format_roll_range(*min, *max));
+        }
+        for flat in &line.flat {
+            rolls.push(format_roll(*flat));
+        }
+    }
+
+    let mut label = String::new();
+    if !rolls.is_empty() {
+        label.push('(');
+        label.push_str(&rolls.join(", "));
+        label.push_str(") ");
+    }
+    let affix = entry.affix.trim();
+    if !affix.is_empty() {
+        label.push('"');
+        label.push_str(affix);
+        label.push_str("\" | ");
+    }
+    label.push_str(&format!("T{}", entry.tier));
+    label
 }
 
 fn optional_u8(ui: &mut egui::Ui, label: &str, value: &mut Option<u8>, default: u8) {
@@ -5095,5 +5184,48 @@ mod tests {
         assert_eq!(state.plan.base.item_class.as_deref(), Some("Gloves"));
         assert!(state.plan.base.tags.contains(&"str_armour".to_string()));
         assert!(state.plan.base.base_names.is_empty());
+    }
+
+    fn pool_mod(template: &str, affix: &str, tier: u32, ranges: &[(f64, f64)]) -> PoolMod {
+        PoolMod {
+            mod_id: format!("Test{tier}"),
+            slot: Slot::Suffix,
+            group: "CriticalStrikeMultiplier".to_string(),
+            affix: affix.to_string(),
+            level: 1,
+            tier,
+            weight: 1000.0,
+            stat_lines: vec![poe_craft::StatLine {
+                template: template.to_string(),
+                ranges: ranges.to_vec(),
+                flat: vec![],
+                unscalable: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn mod_picker_uses_mod_text_and_tier_rolls() {
+        let entry = pool_mod(
+            "#% to Global Critical Strike Multiplier",
+            "of Fury",
+            3,
+            &[(25.0, 29.0)],
+        );
+        assert_eq!(
+            pool_mod_text(&entry),
+            "#% to Global Critical Strike Multiplier"
+        );
+        assert_eq!(pool_mod_tier_label(&entry), "(25-29) \"of Fury\" | T3");
+
+        let prefix = pool_mod("# to maximum Energy Shield", "Blazing", 5, &[(27.0, 31.0)]);
+        assert_eq!(pool_mod_tier_label(&prefix), "(27-31) \"Blazing\" | T5");
+    }
+
+    #[test]
+    fn mod_tier_label_formats_multiple_rolls_and_flat_values() {
+        let mut entry = pool_mod("# to maximum Life", "Hale", 2, &[(1.0, 3.0), (4.0, 4.0)]);
+        entry.stat_lines[0].flat.push(0.4);
+        assert_eq!(pool_mod_tier_label(&entry), "(1-3, 4, 0.4) \"Hale\" | T2");
     }
 }
