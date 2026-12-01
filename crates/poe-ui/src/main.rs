@@ -191,8 +191,6 @@ struct PoEApp {
     items_mode: bool,
     seed: u64,
     seed_enabled: bool,
-    dry_run: bool,
-    once: bool,
     verify_currency: bool,
     hold_currency: bool,
     builder: Option<BuilderState>,
@@ -246,8 +244,6 @@ impl PoEApp {
             items_mode: false,
             seed: 42,
             seed_enabled: false,
-            dry_run: true,
-            once: false,
             verify_currency: true,
             hold_currency: true,
             builder: None,
@@ -482,7 +478,7 @@ impl PoEApp {
                             "Start hotkey ignored while another action is running.".to_string();
                     } else {
                         self.pending_item_anchor = point;
-                        self.start_session();
+                        self.start_session(false);
                     }
                 }
                 WorkerMessage::VisionTest(result) => {
@@ -1997,8 +1993,8 @@ impl PoEApp {
         self.simulation_progress = Some("Stopping...".to_string());
     }
 
-    fn start_session(&mut self) {
-        if self.running || self.update_busy {
+    fn start_session(&mut self, dry_run: bool) {
+        if self.running || self.busy || self.update_busy {
             if self.update_busy {
                 self.status = "Wait for the update check to finish.".to_string();
             }
@@ -2021,13 +2017,7 @@ impl PoEApp {
         let delays = self.delays_path();
         let log_dir = self.log_dir();
         let config = self.config_path();
-        let dry_run = self.dry_run;
-        let once = self.once;
-        let max_steps = if once || dry_run {
-            1
-        } else {
-            self.max_steps.max(1)
-        };
+        let max_steps = if dry_run { 1 } else { self.max_steps.max(1) };
         let max_seconds = self.max_seconds.max(1);
         let max_cost = match self.max_cost.trim() {
             "" => None,
@@ -2052,7 +2042,7 @@ impl PoEApp {
             "Starting real session...".to_string()
         };
         self.status = if dry_run {
-            "Dry run".to_string()
+            "Preview".to_string()
         } else {
             format!("Real session running. {} stops.", self.config.hotkeys.stop)
         };
@@ -2586,47 +2576,19 @@ impl PoEApp {
     }
 
     fn run_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Craft");
+        ui.heading("Run");
         ui.label(format!(
-            "Dry run reads the item and recommends an action. A real run sends mouse clicks; \
+            "Preview reads the item and recommends an action. Start sends mouse clicks; \
              keep the stash/inventory open and use {} to stop.",
             self.config.hotkeys.stop
         ));
-        path_row(
-            ui,
-            "Data cache",
-            &mut self.cache_path,
-            PathKind::File,
-            "target",
-        );
-        path_row(ui, "Plan", &mut self.plan_path, PathKind::File, "plans");
-        path_row(
-            ui,
-            "Calibration",
-            &mut self.calibration_path,
-            PathKind::File,
-            ".",
-        );
-        path_row(ui, "Delays", &mut self.delays_path, PathKind::File, ".");
-        path_row(
-            ui,
-            "Log directory",
-            &mut self.log_dir,
-            PathKind::Directory,
-            "logs",
-        );
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.dry_run, "Dry run");
-            ui.checkbox(&mut self.once, "One step");
             ui.checkbox(&mut self.verify_currency, "Verify currency");
             ui.checkbox(&mut self.hold_currency, "Hold currency");
         });
         ui.horizontal(|ui| {
             ui.label("Max steps");
-            ui.add_enabled(
-                !self.once && !self.dry_run,
-                egui::DragValue::new(&mut self.max_steps).range(1..=1_000_000),
-            );
+            ui.add(egui::DragValue::new(&mut self.max_steps).range(1..=1_000_000));
             ui.label("Max seconds");
             ui.add(egui::DragValue::new(&mut self.max_seconds).range(1..=86_400));
             ui.label("Max cost");
@@ -2637,19 +2599,25 @@ impl PoEApp {
             );
         });
         ui.horizontal(|ui| {
-            let label = if self.dry_run { "Preview" } else { "Start run" };
+            let ready = !self.running && !self.busy && !self.update_busy;
             if ui
-                .add_enabled(!self.running && !self.update_busy, egui::Button::new(label))
+                .add_enabled(ready, egui::Button::new("Preview"))
                 .clicked()
             {
                 self.pending_item_anchor = None;
-                self.start_session();
+                self.start_session(true);
             }
+            let label = if self.running { "Stop" } else { "Start" };
             if ui
-                .add_enabled(self.running, egui::Button::new("Stop"))
+                .add_enabled(self.running || ready, egui::Button::new(label))
                 .clicked()
             {
-                self.stop_session();
+                if self.running {
+                    self.stop_session();
+                } else {
+                    self.pending_item_anchor = None;
+                    self.start_session(false);
+                }
             }
             if self.running {
                 ui.spinner();
@@ -2711,7 +2679,6 @@ impl Drop for PoEApp {
 enum PathKind {
     File,
     SaveFile,
-    Directory,
 }
 
 fn hotkey_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> bool {
@@ -2775,7 +2742,6 @@ fn pick_path(current: &str, kind: PathKind, default_dir: &str) -> Option<PathBuf
         dialog = dialog.set_directory(directory);
     }
     match kind {
-        PathKind::Directory => dialog.pick_folder(),
         PathKind::File | PathKind::SaveFile => {
             if let Some(name) = current.file_name().and_then(|name| name.to_str()) {
                 let extension = current
