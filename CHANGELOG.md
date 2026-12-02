@@ -5,6 +5,36 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-02
+
+### Added
+
+- Exclusive mod-group data from RePoE, merged onto PoB mods by id/type, with
+  the pinned RePoE source embedded in the binary for binary-only updates.
+- Plan validation and simulation honor game mod groups such as
+  `WeaponCasterDamagePrefix` and `GlobalDamageTypeGemLevel`.
+- Plan editor warnings for conflicting required/weighted rows and picker
+  entries, without blocking selection.
+- RePoE lock tooling (`tools/lock_repoe_data.py`) and `data/repoe-lock.json`.
+- Conflict indexes keep slot selection fast while enforcing exclusivity.
+
+### Changed
+
+- Cache schema is now 6; the first run rebuilds and fetches the pinned RePoE
+  `mods.json` (reused if already present).
+- `poe data build` now requires the exclusive-groups file and errors instead of
+  silently writing a groups-less cache.
+- Analytic two-mod estimates account for exclusive groups.
+
+### Fixed
+
+- Plan validation rejects required mod combinations that share an exclusive mod
+  group, including weighted goals whose `min_score` requires conflicting mods.
+- Simulation no longer produces items containing mutually exclusive mods.
+- Conflict checks enforce prefix/suffix caps and use the same candidate set in
+  the editor and validator.
+- Offline builds and binary-only updates can locate the pinned RePoE lock.
+
 ## [0.3.0] - 2026-12-02
 
 ### Added
@@ -64,4 +94,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed obsolete advanced stash helper resources and tracked example plans
   from the repository.
 
+[0.3.1]: https://github.com/MarcelWind/poe-crafter/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/MarcelWind/poe-crafter/compare/v0.2.0...v0.3.0
