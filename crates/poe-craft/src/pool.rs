@@ -1216,26 +1216,16 @@ fn weight_for(entry: &Mod, base_tags: &[String]) -> f64 {
         }
     } else {
         entry
-            .weight_keys
-            .iter()
-            .zip(&entry.weight_values)
-            .find(|(key, _)| {
-                key.as_str() == "default" || base_tags.iter().any(|tag| tag == key.as_str())
-            })
-            .map(|(_, value)| (*value).max(0) as f64)
+            .spawn_weight(base_tags)
+            .map(|value| value.max(0) as f64)
             .unwrap_or(0.0)
     };
     if base <= 0.0 {
         return 0.0;
     }
     let multiplier = entry
-        .weight_multiplier_keys
-        .iter()
-        .zip(&entry.weight_multiplier_values)
-        .find(|(key, _)| {
-            key.as_str() == "default" || base_tags.iter().any(|tag| tag == key.as_str())
-        })
-        .map(|(_, value)| (*value).max(0) as f64 / 100.0)
+        .spawn_weight_multiplier(base_tags)
+        .map(|value| value.max(0) as f64 / 100.0)
         .unwrap_or(1.0);
     base * multiplier
 }
@@ -1531,6 +1521,74 @@ mod tests {
             .prefixes
             .iter()
             .any(|entry| entry.group == "ShaperLife"));
+    }
+
+    #[test]
+    fn dual_influence_opens_both_influence_pools() {
+        let mut data = data();
+        data.bases[0]
+            .influence_tags
+            .insert("shaper".to_string(), "ring_shaper".to_string());
+        data.bases[0]
+            .influence_tags
+            .insert("basilisk".to_string(), "ring_basilisk".to_string());
+        for (id, affix, group, tag, weight) in [
+            (
+                "ShaperLife",
+                "of the Shaper",
+                "ShaperLife",
+                "ring_shaper",
+                500,
+            ),
+            (
+                "HunterLife",
+                "of the Hunt",
+                "HunterLife",
+                "ring_basilisk",
+                300,
+            ),
+        ] {
+            data.mods.push(Mod {
+                id: id.to_string(),
+                domain: ModDomain::Explicit,
+                mod_type: ModType::Prefix,
+                affix: affix.to_string(),
+                stat_texts: vec!["+(20-30) to maximum Life".to_string()],
+                level: 1,
+                group: group.to_string(),
+                exclusive_groups: vec![],
+                weight_keys: vec![tag.to_string(), "default".to_string()],
+                weight_values: vec![weight, 0],
+                weight_multiplier_keys: vec![],
+                weight_multiplier_values: vec![],
+                tags: vec![],
+                trade_hashes: vec![],
+                item_types: vec![],
+            });
+        }
+
+        let mut spec = plan().base;
+        spec.influences = vec![Influence::Shaper, Influence::Hunter];
+        let pool = Pool::from_spec(&data, &spec).unwrap();
+        assert!(pool.base_tags.iter().any(|tag| tag == "ring_shaper"));
+        assert!(pool.base_tags.iter().any(|tag| tag == "ring_basilisk"));
+        for (group, weight) in [("ShaperLife", 500.0), ("HunterLife", 300.0)] {
+            let entry = pool
+                .prefixes
+                .iter()
+                .find(|entry| entry.group == group)
+                .unwrap();
+            assert_eq!(entry.weight, weight);
+        }
+    }
+
+    #[test]
+    fn unsupported_influence_is_rejected() {
+        let data = data();
+        let mut spec = plan().base;
+        spec.influences = vec![Influence::Elder];
+        let error = Pool::from_spec(&data, &spec).unwrap_err();
+        assert!(matches!(error, PoolError::InfluenceUnsupported { .. }));
     }
 
     #[test]

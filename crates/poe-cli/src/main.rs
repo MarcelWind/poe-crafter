@@ -571,6 +571,17 @@ fn print_plan_summary(plan: &Plan, pool: &Pool) {
         pool.item_level,
         pool.base_tags.len()
     );
+    if !plan.base.influences.is_empty() {
+        println!(
+            "Influences: {}",
+            plan.base
+                .influences
+                .iter()
+                .map(|influence| influence.display())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
     println!("Tags: {}", pool.base_tags.join(", "));
 
     let prefix_groups = pool
@@ -837,6 +848,17 @@ fn format_map(map: &BTreeMap<String, f64>) -> String {
         .join(", ")
 }
 
+fn format_influences(influences: &[poe_item::Influence]) -> String {
+    if influences.is_empty() {
+        return "none".to_string();
+    }
+    influences
+        .iter()
+        .map(|influence| influence.display())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn plan_base_warning(base: &BaseSpec, item: &poe_item::ParsedItem, pool: &Pool) -> Option<String> {
     if let (Some(expected), Some(actual)) = (&base.item_class, &item.item_class) {
         if !poe_craft::class_matches(actual, expected) {
@@ -858,6 +880,9 @@ fn plan_base_warning(base: &BaseSpec, item: &poe_item::ParsedItem, pool: &Pool) 
                 ));
             }
         }
+    }
+    if let Some(message) = poe_craft::influence_mismatch(&base.influences, &item.influences) {
+        return Some(message);
     }
     None
 }
@@ -928,6 +953,7 @@ fn plan_check(cache: &Path, plan_path: &Path, item_path: &Path, json: bool) -> R
         let value = serde_json::json!({
             "plan": plan_name,
             "item": state,
+            "influences": parsed.influences,
             "evaluation": evaluation,
             "next_action": recommended,
             "base_warning": base_warning,
@@ -951,6 +977,7 @@ fn plan_check(cache: &Path, plan_path: &Path, item_path: &Path, json: bool) -> R
             state.open_prefixes(),
             state.open_suffixes()
         );
+        println!("Influences: {}", format_influences(&parsed.influences));
         if let Some((index, name, total)) = &step_info {
             println!("Step: {}/{} | {name}", index + 1, total);
         }
@@ -1639,6 +1666,7 @@ fn print_resolved(resolved: &ResolvedItem, all: bool) {
     if let Some(base) = &item.base_type {
         println!("Base: {base}");
     }
+    println!("Influences: {}", format_influences(&item.influences));
     println!("Tags: {}", resolved.base_tags.join(", "));
     let mut flags = Vec::new();
     if item.flags.corrupted {

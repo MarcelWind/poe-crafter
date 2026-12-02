@@ -44,49 +44,7 @@ pub struct BaseSpec {
     pub influences: Vec<Influence>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Influence {
-    Shaper,
-    Elder,
-    Crusader,
-    Redeemer,
-    Hunter,
-    Warlord,
-}
-
-impl Influence {
-    pub fn pob_key(self) -> &'static str {
-        match self {
-            Influence::Shaper => "shaper",
-            Influence::Elder => "elder",
-            Influence::Crusader => "crusader",
-            Influence::Redeemer => "eyrie",
-            Influence::Hunter => "basilisk",
-            Influence::Warlord => "adjudicator",
-        }
-    }
-
-    pub fn display(self) -> &'static str {
-        match self {
-            Influence::Shaper => "Shaper",
-            Influence::Elder => "Elder",
-            Influence::Crusader => "Crusader",
-            Influence::Redeemer => "Redeemer",
-            Influence::Hunter => "Hunter",
-            Influence::Warlord => "Warlord",
-        }
-    }
-
-    pub const ALL: [Influence; 6] = [
-        Influence::Shaper,
-        Influence::Elder,
-        Influence::Crusader,
-        Influence::Redeemer,
-        Influence::Hunter,
-        Influence::Warlord,
-    ];
-}
+pub use poe_item::Influence;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -480,6 +438,31 @@ impl Plan {
     }
 }
 
+/// Describe a difference between the influences a plan expects and the
+/// influences an actual item reports. Order does not matter.
+pub fn influence_mismatch(expected: &[Influence], actual: &[Influence]) -> Option<String> {
+    if expected.len() == actual.len() && expected.iter().all(|influence| actual.contains(influence))
+    {
+        return None;
+    }
+    let format = |influences: &[Influence]| {
+        if influences.is_empty() {
+            "none".to_string()
+        } else {
+            influences
+                .iter()
+                .map(|influence| influence.display())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    Some(format!(
+        "item influences {} do not match plan influences {}",
+        format(actual),
+        format(expected)
+    ))
+}
+
 /// Upper bound for a rare item with at most six affixes. Required entries
 /// consume slots first; only the highest remaining weighted entries can add
 /// score.
@@ -868,6 +851,79 @@ method = "alt_aug_regal"
             }
         }
         assert!(count > 0);
+    }
+
+    #[test]
+    fn parses_two_influences_on_a_concrete_base() {
+        let plan = Plan::from_toml(
+            r#"
+schema = 1
+name = "influenced ring"
+
+[base]
+item_class = "Ring"
+base_names = ["Amethyst Ring"]
+item_level = 86
+influences = ["crusader", "hunter"]
+
+[goal]
+min_prefixes = 1
+
+[[goal.required]]
+group = "IncreasedLife"
+
+[strategy]
+method = "alt_aug_regal"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.base.influences,
+            vec![Influence::Crusader, Influence::Hunter]
+        );
+    }
+
+    #[test]
+    fn rejects_more_than_two_or_duplicate_influences() {
+        let source = |influences: &str| {
+            format!(
+                r#"
+schema = 1
+name = "influenced ring"
+
+[base]
+item_class = "Ring"
+base_names = ["Amethyst Ring"]
+item_level = 86
+influences = [{influences}]
+
+[goal]
+min_prefixes = 1
+
+[[goal.required]]
+group = "IncreasedLife"
+
+[strategy]
+method = "alt_aug_regal"
+"#
+            )
+        };
+        assert!(Plan::from_toml(&source("\"shaper\", \"elder\", \"hunter\"")).is_err());
+        assert!(Plan::from_toml(&source("\"shaper\", \"shaper\"")).is_err());
+    }
+
+    #[test]
+    fn influence_mismatch_is_order_insensitive() {
+        assert_eq!(
+            influence_mismatch(
+                &[Influence::Shaper, Influence::Hunter],
+                &[Influence::Hunter, Influence::Shaper],
+            ),
+            None
+        );
+        let message = influence_mismatch(&[Influence::Shaper], &[]).unwrap();
+        assert!(message.contains("none"));
+        assert!(message.contains("Shaper"));
     }
 
     #[test]

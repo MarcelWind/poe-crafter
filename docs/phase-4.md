@@ -176,4 +176,11 @@ The **Plan** tab authors executable schema 2 plans:
 - validate the base, action sequence, slot caps, and step goals;
 - save atomically to the plan path used by the Simulate and Run tabs.
 
+Influence selection is limited to two distinct classic influences on a concrete
+base. Checking the first influence switches the plan to the currently selected
+base; only influences supported by that base can be enabled. Influence tags open
+the matching PoB influence mods in the pool. `plan check` warns when a live
+item's influences differ from the plan, and live sessions refuse to start on a
+mismatched item.
+
 Schema 1 plans remain available in the Simulate tab and are not editable in the builder.

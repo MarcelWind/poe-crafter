@@ -16,7 +16,7 @@ use poe_craft::{
     StepRunner, StepTransition,
 };
 use poe_data::PobData;
-use poe_item::{parse_item, ParsedItem, Rarity, Resolver};
+use poe_item::{parse_item, Influence, ParsedItem, Rarity, Resolver};
 
 use crate::currency::{currencies_for, Currency};
 use crate::io::{GameIo, IoError};
@@ -141,6 +141,8 @@ pub enum SessionError {
     },
     #[error("target item changed unexpectedly")]
     ItemChanged,
+    #[error("{0}")]
+    InfluenceMismatch(String),
     #[error("no visible item progress after {count} identical results")]
     NoProgress { count: u32 },
     #[error("emergency stop")]
@@ -158,6 +160,7 @@ struct Identity {
     item_class: String,
     item_level: u32,
     sockets: Option<String>,
+    influences: Vec<Influence>,
     implicit_signature: Vec<String>,
 }
 
@@ -287,6 +290,13 @@ impl<'a> CraftSession<'a> {
     fn emit(&mut self, progress: SessionProgress) {
         if let Some(sink) = self.progress.as_mut() {
             sink(progress);
+        }
+    }
+
+    fn expected_influences(&self) -> &[Influence] {
+        match &self.plan {
+            PlanFile::Legacy(plan) => &plan.base.influences,
+            PlanFile::Steps(plan) => &plan.base.influences,
         }
     }
 
@@ -937,6 +947,11 @@ impl<'a> CraftSession<'a> {
                 ));
             }
         }
+        if let Some(message) =
+            poe_craft::influence_mismatch(self.expected_influences(), &parsed.influences)
+        {
+            return Err(SessionError::InfluenceMismatch(message));
+        }
         let item_class = parsed
             .item_class
             .clone()
@@ -962,6 +977,7 @@ impl<'a> CraftSession<'a> {
             item_class,
             item_level,
             sockets: parsed.sockets.clone(),
+            influences: parsed.influences.clone(),
             implicit_signature,
         };
         Ok(Snapshot {
@@ -1108,6 +1124,40 @@ name = "session test"
 item_class = "Ring"
 base_names = ["Test Ring"]
 item_level = 86
+
+[goal]
+min_prefixes = 1
+
+[[goal.required]]
+slot = "prefix"
+group = "Life"
+
+[strategy]
+method = "alt_regal"
+max_attempts = 100
+regal_when_score = 1
+
+[costs]
+alt = 0.1
+transmute = 0.01
+"#,
+            )
+            .unwrap(),
+        )
+    }
+
+    fn influence_plan() -> PlanFile {
+        PlanFile::Legacy(
+            Plan::from_toml(
+                r#"
+schema = 1
+name = "influence session test"
+
+[base]
+item_class = "Ring"
+base_names = ["Test Ring"]
+item_level = 86
+influences = ["shaper"]
 
 [goal]
 min_prefixes = 1
@@ -1428,6 +1478,41 @@ scour = 0.05
         let mut game = MockGame::new(no_life(), vec![changed], currencies(10));
         let result = session(&data, &mut game).run();
         assert!(matches!(result, Err(SessionError::ItemChanged)));
+    }
+
+    #[test]
+    fn influence_mismatch_blocks_before_currency() {
+        let mut data = data();
+        data.bases[0]
+            .influence_tags
+            .insert("shaper".to_string(), "ring_shaper".to_string());
+        let plain = item("Magic", "Hale Test", &["+80 to maximum Life"]);
+        let mut game = MockGame::new(plain, Vec::new(), currencies(10));
+        let error = CraftSession::new(influence_plan(), &data, &mut game, config(), None)
+            .unwrap()
+            .preview()
+            .unwrap_err();
+        assert!(matches!(error, SessionError::InfluenceMismatch(_)));
+        assert!(game.applied.is_empty());
+    }
+
+    #[test]
+    fn matching_influences_allow_preview() {
+        let mut data = data();
+        data.bases[0]
+            .influence_tags
+            .insert("shaper".to_string(), "ring_shaper".to_string());
+        let influenced = item(
+            "Magic",
+            "Hale Test",
+            &["+80 to maximum Life", "Shaper Item"],
+        );
+        let mut game = MockGame::new(influenced, Vec::new(), currencies(10));
+        let preview = CraftSession::new(influence_plan(), &data, &mut game, config(), None)
+            .unwrap()
+            .preview()
+            .unwrap();
+        assert_eq!(preview.item.influences, vec![Influence::Shaper]);
     }
 
     #[test]

@@ -144,6 +144,22 @@ impl Mod {
             .and_then(|index| self.weight_values.get(index).copied())
     }
 
+    /// Spawn weight for a base with these tags. A matching item tag takes
+    /// precedence over `default`, regardless of key order.
+    pub fn spawn_weight(&self, tags: &[String]) -> Option<i32> {
+        matching_weight(&self.weight_keys, &self.weight_values, tags)
+    }
+
+    /// Spawn-weight multiplier for a base with these tags. A matching item tag
+    /// takes precedence over `default`, regardless of key order.
+    pub fn spawn_weight_multiplier(&self, tags: &[String]) -> Option<i32> {
+        matching_weight(
+            &self.weight_multiplier_keys,
+            &self.weight_multiplier_values,
+            tags,
+        )
+    }
+
     /// Whether this mod has a positive chance to spawn on a base with these tags.
     pub fn spawns_on(&self, tags: &[String]) -> bool {
         if !self.item_types.is_empty() {
@@ -152,18 +168,24 @@ impl Mod {
                 .iter()
                 .any(|item_type| tags.iter().any(|tag| tag == item_type));
         }
-        if self.weight_keys.is_empty() {
-            return false;
-        }
-        self.weight_keys.iter().enumerate().any(|(index, key)| {
-            let value = self.weight_values.get(index).copied().unwrap_or(0);
-            value > 0 && (key == "default" || tags.iter().any(|tag| tag == key))
-        })
+        self.spawn_weight(tags).is_some_and(|weight| weight > 0)
     }
 
     pub fn primary_text(&self) -> Option<&str> {
         self.stat_texts.first().map(String::as_str)
     }
+}
+
+fn matching_weight(keys: &[String], values: &[i32], tags: &[String]) -> Option<i32> {
+    keys.iter()
+        .zip(values)
+        .find(|(key, _)| key.as_str() != "default" && tags.iter().any(|tag| tag == key.as_str()))
+        .or_else(|| {
+            keys.iter()
+                .zip(values)
+                .find(|(key, _)| key.as_str() == "default")
+        })
+        .map(|(_, value)| *value)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -233,5 +255,51 @@ impl PobData {
 
     pub fn base_by_name(&self, name: &str) -> Option<&BaseItem> {
         self.bases.iter().find(|entry| entry.name == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mod_with_weights(keys: &[&str], values: &[i32]) -> Mod {
+        Mod {
+            id: "Test".to_string(),
+            domain: ModDomain::Explicit,
+            mod_type: ModType::Prefix,
+            affix: String::new(),
+            stat_texts: vec!["Test".to_string()],
+            level: 1,
+            group: "Test".to_string(),
+            exclusive_groups: Vec::new(),
+            weight_keys: keys.iter().map(|key| (*key).to_string()).collect(),
+            weight_values: values.to_vec(),
+            weight_multiplier_keys: Vec::new(),
+            weight_multiplier_values: Vec::new(),
+            tags: Vec::new(),
+            trade_hashes: Vec::new(),
+            item_types: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn influence_key_wins_over_default_regardless_of_order() {
+        let entry = mod_with_weights(&["default", "ring_shaper"], &[0, 500]);
+        let tags = vec!["ring".to_string(), "ring_shaper".to_string()];
+        assert_eq!(entry.spawn_weight(&tags), Some(500));
+        assert!(entry.spawns_on(&tags));
+
+        let plain = vec!["ring".to_string()];
+        assert_eq!(entry.spawn_weight(&plain), Some(0));
+        assert!(!entry.spawns_on(&plain));
+    }
+
+    #[test]
+    fn multiplier_uses_specific_key_first() {
+        let mut entry = mod_with_weights(&["default"], &[100]);
+        entry.weight_multiplier_keys = vec!["default".to_string(), "ring_shaper".to_string()];
+        entry.weight_multiplier_values = vec![100, 0];
+        let tags = vec!["ring_shaper".to_string()];
+        assert_eq!(entry.spawn_weight_multiplier(&tags), Some(0));
     }
 }

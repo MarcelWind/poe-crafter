@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Classic item influences (Shaper, Elder, Crusader, Redeemer, Hunter, Warlord)
+  in plans and live items: up to two per equipment item, with influence-gated
+  PoB mod pools and their own spawn weights.
+- Plan-tab influence selection that switches to a concrete base and only offers
+  influences supported by that base.
+- Parsed item influence reporting and resolver base tags for influence mods.
+- Influence mismatch warnings in `plan check` and a hard block before live
+  sessions spend currency on a mismatched item.
+
 ## [0.3.1] - 2026-12-02
 
 ### Added

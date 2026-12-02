@@ -212,6 +212,8 @@ min_tier = 2
 
 Run `poe plan validate plans/es-boots-alt-regal-steps.toml` for validation and analytic estimates, or `poe plan simulate ...` for Monte Carlo per-step probabilities. The UI **Plan** tab authors and saves schema 2 plans, and the **Simulate** tab validates and simulates them.
 
+When the plan uses a concrete base, up to two distinct classic influences can be selected. An influence adds that base's PoB influence spawn tags to the explicit pool, enabling the matching influence-specific mods with their own weights. Live runs block an item whose influence set differs from the plan; `poe plan check` reports the mismatch as a warning.
+
 Valid step actions: `transmute`, `alt`, `alt_aug`, `augment`, `regal`, `alch`, `scour`, `scour_alch`, `chaos`. Every step has an acceptance goal; `on_fail = "restart" | "continue" | "abort"` controls what happens when an action does not satisfy it.
 
 Schema 1 plans remain supported. Old data caches are rebuilt automatically because the cache now carries a schema header.

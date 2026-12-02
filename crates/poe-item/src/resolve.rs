@@ -455,7 +455,9 @@ impl<'a> Resolver<'a> {
 
     fn base_tags_for(&self, item: &ParsedItem) -> Vec<String> {
         if let Some(base) = self.base_for_item(item) {
-            return base.tags.clone();
+            let mut tags = base.tags.clone();
+            append_influence_tags(&mut tags, base, &item.influences);
+            return tags;
         }
         let Some(item_class) = &item.item_class else {
             return Vec::new();
@@ -464,9 +466,27 @@ impl<'a> Resolver<'a> {
         for base in &self.data.bases {
             if class_matches(item_class, &base.item_class) {
                 tags.extend(base.tags.iter().cloned());
+                let mut influence_tags = Vec::new();
+                append_influence_tags(&mut influence_tags, base, &item.influences);
+                tags.extend(influence_tags);
             }
         }
         tags.into_iter().collect()
+    }
+}
+
+fn append_influence_tags(
+    tags: &mut Vec<String>,
+    base: &poe_data::BaseItem,
+    influences: &[crate::influence::Influence],
+) {
+    for influence in influences {
+        let Some(tag) = base.influence_tags.get(influence.pob_key()) else {
+            continue;
+        };
+        if !tags.contains(tag) {
+            tags.push(tag.clone());
+        }
     }
 }
 
@@ -676,6 +696,46 @@ mod tests {
         let matched = resolved.groups[0].matched.as_ref().unwrap();
         assert_eq!(matched.mod_id, "Move6");
         assert_eq!(matched.tier, Some(1));
+    }
+
+    #[test]
+    fn influence_lines_add_base_spawn_tags() {
+        let mut data = synthetic_data();
+        data.bases[0]
+            .influence_tags
+            .insert("shaper".to_string(), "ring_shaper".to_string());
+        data.mods.push(Mod {
+            id: "ShaperSpell".to_string(),
+            domain: ModDomain::Explicit,
+            mod_type: ModType::Prefix,
+            affix: "of the Shaper".to_string(),
+            stat_texts: vec!["55% increased Spell Damage".to_string()],
+            level: 80,
+            group: "ShaperSpellDamage".to_string(),
+            exclusive_groups: vec![],
+            weight_keys: vec!["ring_shaper".to_string(), "default".to_string()],
+            weight_values: vec![1000, 0],
+            weight_multiplier_keys: vec![],
+            weight_multiplier_values: vec![],
+            tags: vec![],
+            trade_hashes: vec![],
+            item_types: vec![],
+        });
+        let resolver = Resolver::new(&data);
+
+        let plain = parse_item(
+            "Rarity: Rare\nName\nTest Ring\n--------\nItem Level: 86\n--------\n55% increased Spell Damage\n",
+        );
+        let plain = resolver.resolve_item(&plain);
+        assert!(!plain.base_tags.iter().any(|tag| tag == "ring_shaper"));
+
+        let influenced = parse_item(
+            "Rarity: Rare\nName\nTest Ring\n--------\nItem Level: 86\n--------\nShaper Item\n--------\n55% increased Spell Damage\n",
+        );
+        let influenced = resolver.resolve_item(&influenced);
+        assert!(influenced.base_tags.iter().any(|tag| tag == "ring_shaper"));
+        let matched = influenced.groups[0].matched.as_ref().unwrap();
+        assert_eq!(matched.mod_id, "ShaperSpell");
     }
 
     #[test]

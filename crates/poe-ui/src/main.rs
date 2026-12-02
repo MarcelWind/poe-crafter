@@ -12,10 +12,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use poe_craft::{
-    analytic_estimates, attempts_for_confidence, conflict_key, expected_attempts,
+    analytic_estimates, attempts_for_confidence, base_influences, conflict_key, expected_attempts,
     is_supported_base, simulate_build_streaming, AugmentMode, BaseSpec, BuildOptions, BuildPlan,
-    BuildSimLimit, BuildSimProgress, Costs, EstimateSource, Goal, OnFail, PlanFile, PlanStep, Pool,
-    PoolMod, Requirement, SimError, Slot, StartRarity, StepAction, StepEstimate,
+    BuildSimLimit, BuildSimProgress, Costs, EstimateSource, Goal, Influence, OnFail, PlanFile,
+    PlanStep, Pool, PoolMod, Requirement, SimError, Slot, StartRarity, StepAction, StepEstimate,
 };
 use poe_data::{load_cache, BaseItem, PobData};
 use poe_input::{
@@ -3371,6 +3371,19 @@ fn inspect_text(cache: &Path, text: &str) -> Result<String, String> {
     if let Some(base) = &parsed.base_type {
         out.push_str(&format!("Base: {base}\n"));
     }
+    out.push_str(&format!(
+        "Influences: {}\n",
+        if parsed.influences.is_empty() {
+            "none".to_string()
+        } else {
+            parsed
+                .influences
+                .iter()
+                .map(|influence| influence.display())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    ));
     out.push_str(&format!("Tags: {}\n\n", resolved.base_tags.join(", ")));
     for group in &resolved.groups {
         out.push_str(&format!("[{:>2}] {:?}\n", group.index, group.kind));
@@ -3841,6 +3854,7 @@ struct BuilderState {
     base_path: Vec<usize>,
     base_leaf: Option<BaseLeaf>,
     selected_base: String,
+    available_influences: Vec<Influence>,
     selected_cluster_tag: Option<String>,
     base_items_open: bool,
     base_dirty: bool,
@@ -3869,6 +3883,10 @@ impl BuilderState {
         let selected_base = base_leaf
             .as_ref()
             .and_then(|leaf| leaf.bases.first().cloned())
+            .unwrap_or_default();
+        let available_influences = data
+            .base_by_name(&selected_base)
+            .map(base_influences)
             .unwrap_or_default();
         let plan = BuildPlan {
             schema: 2,
@@ -3902,6 +3920,7 @@ impl BuilderState {
             base_path,
             base_leaf,
             selected_base,
+            available_influences,
             selected_cluster_tag: None,
             base_items_open: false,
             base_dirty: false,
@@ -3993,6 +4012,7 @@ impl BuilderState {
             self.base_leaf = Some(leaf);
             self.base_dirty = true;
         }
+        self.refresh_available_influences();
         self.sync_base();
     }
 
@@ -4015,6 +4035,7 @@ impl BuilderState {
     fn sync_cosmetic_from_plan(&mut self) {
         self.selected_cluster_tag = None;
         let Some(leaf) = self.base_leaf.clone() else {
+            self.refresh_available_influences();
             return;
         };
         for base in &leaf.bases {
@@ -4031,11 +4052,21 @@ impl BuilderState {
                         .cloned()
                         .unwrap_or_else(|| skill.name.clone());
                     self.selected_base = format!("{base} — {enchant}");
+                    self.refresh_available_influences();
                     return;
                 }
             }
         }
-        self.selected_base = leaf.bases.first().cloned().unwrap_or_default();
+        self.selected_base = self
+            .plan
+            .base
+            .base_names
+            .first()
+            .filter(|name| leaf.bases.contains(name))
+            .cloned()
+            .or_else(|| leaf.bases.first().cloned())
+            .unwrap_or_default();
+        self.refresh_available_influences();
     }
 
     fn cosmetic_bases(&self, leaf: &BaseLeaf) -> Vec<BaseChoice> {
@@ -4064,9 +4095,13 @@ impl BuilderState {
 
     fn set_cosmetic_base(&mut self, choice: BaseChoice) {
         let previous_tag = self.selected_cluster_tag.clone();
+        let base_name = choice.label.clone();
+        let base_specific =
+            !self.plan.base.base_names.is_empty() || !self.plan.base.influences.is_empty();
         self.selected_base = choice.label;
         self.selected_cluster_tag = choice.tag;
         self.base_items_open = false;
+        self.refresh_available_influences();
         let cluster_leaf = self.base_leaf.as_ref().is_some_and(|leaf| {
             leaf.bases
                 .iter()
@@ -4075,7 +4110,59 @@ impl BuilderState {
         if cluster_leaf && (self.selected_cluster_tag.is_some() || previous_tag.is_some()) {
             self.base_dirty = true;
             self.sync_base();
+        } else if base_specific && !cluster_leaf {
+            self.apply_specific_base(&base_name);
         }
+    }
+
+    fn refresh_available_influences(&mut self) {
+        let available = self
+            .data
+            .base_by_name(&self.selected_base)
+            .map(base_influences)
+            .unwrap_or_default();
+        self.available_influences = available;
+    }
+
+    fn set_influence(&mut self, influence: Influence, enabled: bool) {
+        if enabled {
+            if self.plan.base.influences.contains(&influence)
+                || self.plan.base.influences.len() >= 2
+                || !self.available_influences.contains(&influence)
+            {
+                return;
+            }
+            if self.plan.base.base_names.is_empty() {
+                if self.selected_base.is_empty() {
+                    return;
+                }
+                self.plan.base.base_names = vec![self.selected_base.clone()];
+            }
+            self.plan.base.influences.push(influence);
+        } else {
+            self.plan
+                .base
+                .influences
+                .retain(|entry| *entry != influence);
+        }
+    }
+
+    fn apply_specific_base(&mut self, base_name: &str) {
+        let Some(base) = self.data.base_by_name(base_name) else {
+            return;
+        };
+        let supported = base_influences(base);
+        let before = self.plan.base.influences.len();
+        self.plan
+            .base
+            .influences
+            .retain(|influence| supported.contains(influence));
+        if before != self.plan.base.influences.len() {
+            self.output = format!(
+                "Base {base_name} does not support all selected influences; unsupported influences were removed."
+            );
+        }
+        self.plan.base.base_names = vec![base_name.to_string()];
     }
 
     fn rebuild_pool(&mut self) {
@@ -4438,17 +4525,34 @@ impl BuilderState {
                 self.plan.base.base_names.join(", ")
             ));
         }
-        if !self.plan.base.influences.is_empty() {
-            ui.small(format!(
-                "Loaded influences: {} (select a class to clear)",
-                self.plan
-                    .base
-                    .influences
-                    .iter()
-                    .map(|influence| influence.display())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
+        let mut influence_change = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Influences");
+            if self.available_influences.is_empty() {
+                ui.small("this base does not support influences");
+                return;
+            }
+            let selected_count = self.plan.base.influences.len();
+            for influence in Influence::ALL {
+                let supported = self.available_influences.contains(&influence);
+                let mut checked = self.plan.base.influences.contains(&influence);
+                let can_toggle = supported && (checked || selected_count < 2);
+                let mut response = ui.add_enabled(
+                    can_toggle,
+                    egui::Checkbox::new(&mut checked, influence.display()),
+                );
+                if !supported {
+                    response = response.on_disabled_hover_text("not supported by this base");
+                } else if !checked && selected_count >= 2 {
+                    response = response.on_disabled_hover_text("at most two influences");
+                }
+                if response.changed() {
+                    influence_change = Some((influence, checked));
+                }
+            }
+        });
+        if let Some((influence, enabled)) = influence_change {
+            self.set_influence(influence, enabled);
         }
         self.sync_base();
 
@@ -5690,11 +5794,21 @@ fn validate_build_plan(data: &PobData, plan: &BuildPlan) -> Result<String, Strin
     let summary = plan.validate(data).map_err(|error| error.to_string())?;
     let pool = plan.pool(data).map_err(|error| error.to_string())?;
     let mut out = format!(
-        "Plan: {}\nBase: {}\nItem level: {}\nUnrestricted: {}\nTags: {}\nPool: {} prefixes, {} suffixes\nSteps: {}\n",
+        "Plan: {}\nBase: {}\nItem level: {}\nUnrestricted: {}\nInfluences: {}\nTags: {}\nPool: {} prefixes, {} suffixes\nSteps: {}\n",
         plan.name,
         summary.base,
         summary.item_level,
         plan.base.unrestricted,
+        if plan.base.influences.is_empty() {
+            "none".to_string()
+        } else {
+            plan.base
+                .influences
+                .iter()
+                .map(|influence| influence.display())
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
         summary.base_tags.join(", "),
         summary.prefixes,
         summary.suffixes,
@@ -6504,6 +6618,79 @@ mod tests {
         assert_eq!(state.plan.base.item_class.as_deref(), Some("Gloves"));
         assert!(state.plan.base.tags.contains(&"str_armour".to_string()));
         assert!(state.plan.base.base_names.is_empty());
+    }
+
+    fn with_influences(mut data: PobData, base_name: &str, influences: &[(&str, &str)]) -> PobData {
+        let base = data
+            .bases
+            .iter_mut()
+            .find(|base| base.name == base_name)
+            .unwrap();
+        for (key, tag) in influences {
+            base.influence_tags
+                .insert((*key).to_string(), (*tag).to_string());
+        }
+        data
+    }
+
+    #[test]
+    fn influence_selection_switches_to_concrete_base_and_caps_at_two() {
+        let data = with_influences(
+            data(),
+            "Iron Gauntlets",
+            &[
+                ("shaper", "gloves_shaper"),
+                ("adjudicator", "gloves_adjudicator"),
+                ("basilisk", "gloves_basilisk"),
+            ],
+        );
+        let mut state = BuilderState::new(Arc::new(data));
+        let path = state.base_paths["Iron Gauntlets"].clone();
+        state.set_base_path(path);
+        state.set_influence(Influence::Shaper, true);
+        assert_eq!(state.plan.base.base_names, vec!["Iron Gauntlets"]);
+        assert_eq!(state.plan.base.influences, vec![Influence::Shaper]);
+
+        state.set_influence(Influence::Warlord, true);
+        state.set_influence(Influence::Hunter, true);
+        assert_eq!(
+            state.plan.base.influences,
+            vec![Influence::Shaper, Influence::Warlord]
+        );
+    }
+
+    #[test]
+    fn changing_to_an_unsupported_base_removes_influences() {
+        let data = with_influences(data(), "Fiend Dagger", &[("shaper", "dagger_shaper")]);
+        let mut state = BuilderState::new(Arc::new(data));
+        let path = state.base_paths["Fiend Dagger"].clone();
+        state.set_base_path(path);
+        state.set_cosmetic_base(BaseChoice {
+            label: "Fiend Dagger".to_string(),
+            tag: None,
+        });
+        state.set_influence(Influence::Shaper, true);
+        assert_eq!(state.plan.base.influences, vec![Influence::Shaper]);
+
+        state.set_cosmetic_base(BaseChoice {
+            label: "Boot Blade".to_string(),
+            tag: None,
+        });
+        assert!(state.plan.base.influences.is_empty());
+        assert_eq!(state.plan.base.base_names, vec!["Boot Blade"]);
+    }
+
+    #[test]
+    fn loading_a_plan_preserves_its_concrete_base() {
+        let data = with_influences(data(), "Fiend Dagger", &[("shaper", "dagger_shaper")]);
+        let mut state = BuilderState::new(Arc::new(data));
+        let path = state.base_paths["Fiend Dagger"].clone();
+        state.set_base_path(path);
+        state.plan.base.base_names = vec!["Fiend Dagger".to_string()];
+        state.selected_base = "Boot Blade".to_string();
+        state.select_base_from_plan();
+        state.sync_cosmetic_from_plan();
+        assert_eq!(state.selected_base, "Fiend Dagger");
     }
 
     fn pool_mod(template: &str, affix: &str, tier: u32, ranges: &[(f64, f64)]) -> PoolMod {

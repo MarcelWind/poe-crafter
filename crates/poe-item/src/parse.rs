@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::influence::Influence;
 use crate::normalize::{normalize_item_line, LineFlags, NormalizedText};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +113,8 @@ pub struct ParsedItem {
     pub item_level: Option<u32>,
     pub quality: Option<i32>,
     pub sockets: Option<String>,
+    #[serde(default)]
+    pub influences: Vec<Influence>,
     pub flags: ItemFlags,
     pub groups: Vec<ModGroup>,
     pub notes: Vec<String>,
@@ -154,6 +157,7 @@ pub fn parse_item(raw: &str) -> ParsedItem {
         item_level: None,
         quality: None,
         sockets: None,
+        influences: Vec::new(),
         flags: ItemFlags {
             identified: true,
             ..ItemFlags::default()
@@ -287,7 +291,7 @@ pub fn parse_item(raw: &str) -> ParsedItem {
         }
 
         if is_state_line(line) {
-            apply_state_line(line, &mut item.flags);
+            apply_state_line(line, &mut item.flags, &mut item.influences);
             flush_group(&mut current, &mut item.groups);
             continue;
         }
@@ -421,7 +425,13 @@ fn is_state_line(line: &str) -> bool {
     )
 }
 
-fn apply_state_line(line: &str, flags: &mut ItemFlags) {
+fn apply_state_line(line: &str, flags: &mut ItemFlags, influences: &mut Vec<Influence>) {
+    if let Some(influence) = Influence::from_item_line(line) {
+        if !influences.contains(&influence) {
+            influences.push(influence);
+        }
+        return;
+    }
     match line {
         "Corrupted" => flags.corrupted = true,
         "Unidentified" => flags.identified = false,
@@ -742,6 +752,35 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn parses_item_influences() {
+        let item = parse_item(&sample("advanced-1"));
+        assert_eq!(
+            item.influences,
+            vec![Influence::Crusader, Influence::Hunter]
+        );
+
+        let item = parse_item(&sample("advanced-16"));
+        assert_eq!(
+            item.influences,
+            vec![Influence::Crusader, Influence::Hunter]
+        );
+
+        let item = parse_item(&sample("advanced-3"));
+        assert_eq!(item.influences, vec![Influence::Crusader]);
+        assert!(item
+            .explicit_groups()
+            .all(|group| group.lines.iter().all(|line| !line.text.contains("Item"))));
+    }
+
+    #[test]
+    fn influence_lines_deduplicate_and_keep_order() {
+        let item = parse_item(
+            "Item Class: Rings\nRarity: Rare\nName\nBase\n--------\nItem Level: 86\n--------\nShaper Item\nElder Item\nShaper Item\n",
+        );
+        assert_eq!(item.influences, vec![Influence::Shaper, Influence::Elder]);
     }
 
     #[test]
