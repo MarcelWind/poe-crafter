@@ -85,6 +85,16 @@ pub fn evaluate(goal: &Goal, state: &ItemState) -> GoalEvaluation {
     }
 }
 
+fn requirement_value(requirement: &Requirement, entry: &StateMod) -> Option<f64> {
+    if requirement.value_average {
+        let first = entry.value(requirement.value_index)?;
+        let second = entry.value(requirement.value_index + 1)?;
+        Some((first + second) / 2.0)
+    } else {
+        entry.value(requirement.value_index)
+    }
+}
+
 pub fn requirement_matches(requirement: &Requirement, entry: &StateMod) -> bool {
     if requirement.slot != crate::plan::Slot::Any && requirement.slot != entry.slot {
         return false;
@@ -105,10 +115,7 @@ pub fn requirement_matches(requirement: &Requirement, entry: &StateMod) -> bool 
         }
     }
     if let Some(min_value) = requirement.min_value {
-        if entry
-            .value(requirement.value_index)
-            .is_none_or(|value| value < min_value)
-        {
+        if requirement_value(requirement, entry).is_none_or(|value| value < min_value) {
             return false;
         }
     }
@@ -304,6 +311,7 @@ mod tests {
                 min_value: Some(80.0),
                 min_percentile: None,
                 value_index: 0,
+                value_average: false,
                 weight: 1,
                 label: None,
             }],
@@ -356,6 +364,33 @@ mod tests {
         assert_eq!(result.required_matched, 1);
         assert_eq!(result.score, 1);
         assert!(!result.missing_required.is_empty());
+    }
+
+    #[test]
+    fn value_average_uses_midpoint() {
+        let requirement = Requirement {
+            slot: Slot::Prefix,
+            group: Some("AddedPhysicalDamage".to_string()),
+            min_value: Some(10.0),
+            value_index: 0,
+            value_average: true,
+            ..Requirement::default()
+        };
+        let mod_entry = StateMod {
+            slot: Slot::Prefix,
+            group: "AddedPhysicalDamage".to_string(),
+            affix: String::new(),
+            tier: Some(1),
+            values: vec![5.0, 15.0],
+            percentiles: vec![0.0, 1.0],
+        };
+        assert!(requirement_matches(&requirement, &mod_entry));
+
+        let higher = Requirement {
+            min_value: Some(10.1),
+            ..requirement
+        };
+        assert!(!requirement_matches(&higher, &mod_entry));
     }
 
     #[test]

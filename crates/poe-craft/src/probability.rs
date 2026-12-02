@@ -215,9 +215,64 @@ fn matches_group_affix(requirement: &Requirement, entry: &PoolMod) -> bool {
     true
 }
 
+fn value_interval(entry: &PoolMod, value_index: usize) -> Option<(f64, f64)> {
+    let mut index = 0usize;
+    for line in &entry.stat_lines {
+        for (min, max) in &line.ranges {
+            if index == value_index {
+                return Some((*min, *max));
+            }
+            index += 1;
+        }
+        for flat in &line.flat {
+            if index == value_index {
+                return Some((*flat, *flat));
+            }
+            index += 1;
+        }
+    }
+    None
+}
+
 fn tier_success_fraction(entry: &PoolMod, requirement: &Requirement) -> f64 {
     if requirement.min_tier.is_some_and(|tier| entry.tier > tier) {
         return 0.0;
+    }
+    if requirement.value_average {
+        let Some((first_min, first_max)) = value_interval(entry, requirement.value_index) else {
+            return 0.0;
+        };
+        let Some((second_min, second_max)) = value_interval(entry, requirement.value_index + 1)
+        else {
+            return 0.0;
+        };
+        let min_avg = (first_min + second_min) / 2.0;
+        let max_avg = (first_max + second_max) / 2.0;
+        let mut threshold = min_avg;
+        if let Some(min_value) = requirement.min_value {
+            threshold = threshold.max(min_value);
+        }
+        let value_probability = if max_avg <= min_avg {
+            if max_avg >= threshold {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            ((max_avg - threshold) / (max_avg - min_avg)).clamp(0.0, 1.0)
+        };
+        let percentile_probability = match requirement.min_percentile {
+            None => 1.0,
+            Some(percentile) if first_max <= first_min => {
+                if 0.5 >= percentile {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            Some(percentile) => (1.0 - percentile).clamp(0.0, 1.0),
+        };
+        return (value_probability * percentile_probability).clamp(0.0, 1.0);
     }
     let mut index = 0usize;
     for line in &entry.stat_lines {
@@ -331,5 +386,38 @@ mod tests {
             let expected = 1.0 / p;
             assert!((attempts - expected).abs() <= 1.0);
         }
+    }
+
+    #[test]
+    fn average_success_uses_midpoint_interval() {
+        let entry = PoolMod {
+            mod_id: "Test".to_string(),
+            slot: crate::plan::Slot::Prefix,
+            group: "AddedPhysicalDamage".to_string(),
+            affix: String::new(),
+            level: 1,
+            tier: 1,
+            weight: 1.0,
+            stat_lines: vec![crate::pool::StatLine {
+                template: "Adds # to # Physical Damage to Attacks".to_string(),
+                ranges: vec![(0.0, 10.0), (0.0, 10.0)],
+                flat: vec![],
+                unscalable: false,
+            }],
+        };
+        let requirement = Requirement {
+            group: Some("AddedPhysicalDamage".to_string()),
+            min_value: Some(5.0),
+            value_index: 0,
+            value_average: true,
+            ..Requirement::default()
+        };
+        assert!((tier_success_fraction(&entry, &requirement) - 0.5).abs() < 1e-9);
+
+        let requirement = Requirement {
+            min_value: Some(10.0),
+            ..requirement
+        };
+        assert_eq!(tier_success_fraction(&entry, &requirement), 0.0);
     }
 }

@@ -128,6 +128,8 @@ pub struct Requirement {
     pub min_percentile: Option<f64>,
     #[serde(default)]
     pub value_index: usize,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub value_average: bool,
     #[serde(default = "default_weight")]
     pub weight: i32,
     #[serde(default)]
@@ -232,6 +234,7 @@ impl Default for Requirement {
             min_value: None,
             min_percentile: None,
             value_index: 0,
+            value_average: false,
             weight: default_weight(),
             label: None,
         }
@@ -240,6 +243,10 @@ impl Default for Requirement {
 
 fn default_weight() -> i32 {
     1
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_max_attempts() -> u32 {
@@ -520,6 +527,9 @@ fn validate_requirement(requirement: &Requirement, label: &str, errors: &mut Vec
         if !value.is_finite() {
             errors.push(format!("{label}.min_value must be finite"));
         }
+    }
+    if requirement.value_average && requirement.min_value.is_none() {
+        errors.push(format!("{label}.value_average requires min_value"));
     }
 }
 

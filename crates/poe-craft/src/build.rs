@@ -26,7 +26,7 @@ pub enum BuildError {
     Plan(#[from] PlanError),
     #[error(transparent)]
     Pool(#[from] PoolError),
-    #[error("invalid build plan: {0}")]
+    #[error("{0}")]
     Invalid(String),
 }
 
@@ -272,9 +272,8 @@ impl BuildPlan {
     /// Validate the base, influence set, and every step goal against the pool.
     pub fn validate_pool(&self, data: &PobData) -> Result<Pool, BuildError> {
         let pool = Pool::from_spec(data, &self.base)?;
-        for (index, step) in self.steps.iter().enumerate() {
-            pool.validate_goal(&step.goal, step.action.caps())
-                .map_err(|error| BuildError::Invalid(format!("steps[{index}]: {error}")))?;
+        for step in &self.steps {
+            pool.validate_goal(&step.goal, step.action.caps(), Some(&step.name))?;
         }
         Ok(pool)
     }

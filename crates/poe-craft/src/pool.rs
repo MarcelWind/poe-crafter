@@ -20,10 +20,19 @@ pub enum PoolError {
     NoBaseTags,
     #[error("no eligible prefix or suffix mods for this base and item level")]
     NoMods,
-    #[error("{label} cannot match any eligible mod: {reason}")]
+    #[error("{label}: {reason}")]
     ImpossibleRequirement { label: String, reason: String },
     #[error("base {base} does not support the {influence} influence")]
     InfluenceUnsupported { base: String, influence: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct BaseModInfo {
+    slot: Slot,
+    group: String,
+    affix: String,
+    level: i64,
+    tier: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,6 +92,7 @@ pub struct Pool {
     suffix_cumulative: Vec<f64>,
     prefix_group_weight: HashMap<String, f64>,
     suffix_group_weight: HashMap<String, f64>,
+    excluded_mods: Vec<BaseModInfo>,
 }
 
 impl Pool {
@@ -102,44 +112,46 @@ impl Pool {
         };
 
         let mut candidate_mods: Vec<(ModType, &Mod, f64)> = Vec::new();
+        let mut excluded_raw: Vec<(ModType, &Mod)> = Vec::new();
+        let mut levels: BTreeMap<(ModType, String), BTreeSet<i64>> = BTreeMap::new();
         let jewel_domain = jewel_domain(&base_tags);
         for entry in &data.mods {
             if !entry.mod_type.is_affix()
                 || (entry.domain != ModDomain::Explicit && Some(entry.domain) != jewel_domain)
+                || entry.stat_texts.is_empty()
             {
-                continue;
-            }
-            if entry.level > max_mod_level as i64 || entry.stat_texts.is_empty() {
                 continue;
             }
             let weight = weight_for(entry, &base_tags);
             if weight <= 0.0 {
                 continue;
             }
-            candidate_mods.push((entry.mod_type, entry, weight));
-        }
-
-        let mut levels: BTreeMap<(ModType, String), BTreeSet<i64>> = BTreeMap::new();
-        for (mod_type, entry, _) in &candidate_mods {
             levels
-                .entry((*mod_type, entry.group.clone()))
+                .entry((entry.mod_type, entry.group.clone()))
                 .or_default()
                 .insert(entry.level);
+            if entry.level <= max_mod_level as i64 {
+                candidate_mods.push((entry.mod_type, entry, weight));
+            } else {
+                excluded_raw.push((entry.mod_type, entry));
+            }
         }
+
+        let excluded_mods = excluded_raw
+            .into_iter()
+            .map(|(mod_type, entry)| BaseModInfo {
+                slot: slot_for_mod_type(mod_type),
+                group: entry.group.clone(),
+                affix: entry.affix.clone(),
+                level: entry.level,
+                tier: tier_for(&levels, mod_type, &entry.group, entry.level),
+            })
+            .collect::<Vec<_>>();
 
         let mut prefixes = Vec::new();
         let mut suffixes = Vec::new();
         for (mod_type, entry, weight) in candidate_mods {
-            let tier = levels
-                .get(&(mod_type, entry.group.clone()))
-                .and_then(|levels| {
-                    levels
-                        .iter()
-                        .rev()
-                        .position(|level| *level == entry.level)
-                        .map(|position| position as u32 + 1)
-                })
-                .unwrap_or(1);
+            let tier = tier_for(&levels, mod_type, &entry.group, entry.level);
             let stat_lines = entry
                 .stat_texts
                 .iter()
@@ -187,28 +199,47 @@ impl Pool {
             suffix_weight,
             prefixes,
             suffixes,
+            excluded_mods,
         };
 
         Ok(pool)
     }
 
     pub fn validate_requirements(&self, plan: &Plan) -> Result<(), PoolError> {
-        self.validate_goal(&plan.goal, (3, 3))
+        self.validate_goal(&plan.goal, (3, 3), None)
     }
 
-    pub fn validate_goal(&self, goal: &Goal, caps: (u8, u8)) -> Result<(), PoolError> {
-        for (index, requirement) in goal.required.iter().enumerate() {
-            self.validate_requirement(requirement, &format!("required[{index}]"))?;
+    pub fn validate_goal(
+        &self,
+        goal: &Goal,
+        caps: (u8, u8),
+        step_name: Option<&str>,
+    ) -> Result<(), PoolError> {
+        let step = step_prefix(step_name);
+        for requirement in &goal.required {
+            self.validate_requirement(
+                requirement,
+                &format!("{step}{}", requirement_label(requirement, "required")),
+            )?;
         }
-        for (index, requirement) in goal.weighted.iter().enumerate() {
-            self.validate_requirement(requirement, &format!("weighted[{index}]"))?;
+        for requirement in &goal.weighted {
+            self.validate_requirement(
+                requirement,
+                &format!("{step}{}", requirement_label(requirement, "weighted")),
+            )?;
         }
-        self.validate_required_layout(goal, caps)
+        self.validate_required_layout(goal, caps, step_name)
     }
 
-    fn validate_required_layout(&self, goal: &Goal, caps: (u8, u8)) -> Result<(), PoolError> {
+    fn validate_required_layout(
+        &self,
+        goal: &Goal,
+        caps: (u8, u8),
+        step_name: Option<&str>,
+    ) -> Result<(), PoolError> {
+        let step = step_prefix(step_name);
         let mut options: Vec<Vec<Slot>> = Vec::with_capacity(goal.required.len());
-        for (index, requirement) in goal.required.iter().enumerate() {
+        for requirement in &goal.required {
             let mut slots = Vec::new();
             if matches!(requirement.slot, Slot::Prefix | Slot::Any)
                 && self
@@ -228,8 +259,8 @@ impl Pool {
             }
             if slots.is_empty() {
                 return Err(PoolError::ImpossibleRequirement {
-                    label: format!("required[{index}]"),
-                    reason: "no eligible prefix or suffix mod".to_string(),
+                    label: format!("{step}{}", requirement_label(requirement, "required")),
+                    reason: "is not available in a prefix or suffix slot on this base".to_string(),
                 });
             }
             options.push(slots);
@@ -256,8 +287,8 @@ impl Pool {
         );
         if !feasible {
             return Err(PoolError::ImpossibleRequirement {
-                label: "required layout".to_string(),
-                reason: "required affixes cannot fit the slot caps".to_string(),
+                label: format!("{step}required mods"),
+                reason: "cannot fit into the item's prefix/suffix slots".to_string(),
             });
         }
         Ok(())
@@ -273,33 +304,81 @@ impl Pool {
             .iter()
             .filter(|entry| matches_group_affix(requirement, entry))
             .collect::<Vec<_>>();
+        let excluded_matching = self
+            .excluded_mods
+            .iter()
+            .filter(|entry| matches_base_mod(requirement, entry))
+            .collect::<Vec<_>>();
         if matching.is_empty() {
+            let reason = excluded_matching
+                .iter()
+                .map(|entry| entry.level)
+                .min()
+                .map(|level| {
+                    format!(
+                        "requires item level {level} (current item level {})",
+                        self.item_level
+                    )
+                })
+                .unwrap_or_else(|| "is not available on this base".to_string());
             return Err(PoolError::ImpossibleRequirement {
                 label: label.to_string(),
-                reason: "no mod with this slot/group/affix".to_string(),
+                reason,
             });
         }
         if let Some(min_tier) = requirement.min_tier {
+            let best_available = matching.iter().map(|entry| entry.tier).min();
             matching.retain(|entry| entry.tier <= min_tier);
             if matching.is_empty() {
+                let required_level = excluded_matching
+                    .iter()
+                    .filter(|entry| entry.tier <= min_tier)
+                    .map(|entry| entry.level)
+                    .min();
+                let best = best_available.unwrap_or(0);
+                let reason = match required_level {
+                    Some(level) => format!(
+                        "tier {min_tier} or better requires item level {level} (current item level {}); best available: T{best}",
+                        self.item_level
+                    ),
+                    None => format!(
+                        "tier {min_tier} or better does not exist for this base; best available: T{best}"
+                    ),
+                };
                 return Err(PoolError::ImpossibleRequirement {
                     label: label.to_string(),
-                    reason: format!("no eligible tier <= {min_tier}"),
+                    reason,
                 });
             }
         }
         if requirement.min_value.is_some() || requirement.min_percentile.is_some() {
             let mut reachable = false;
             for entry in &matching {
-                if value_reachable(entry, requirement.value_index, requirement.min_value) {
+                if value_reachable(
+                    entry,
+                    requirement.value_index,
+                    requirement.min_value,
+                    requirement.value_average,
+                ) {
                     reachable = true;
                     break;
                 }
             }
             if !reachable {
+                let reason = if let Some(min_value) = requirement.min_value {
+                    if requirement.value_average {
+                        format!("cannot roll an average value of at least {min_value}")
+                    } else {
+                        format!("cannot roll a value of at least {min_value}")
+                    }
+                } else if let Some(min_percentile) = requirement.min_percentile {
+                    format!("cannot roll a percentile of at least {min_percentile}")
+                } else {
+                    "cannot roll the requested value".to_string()
+                };
                 return Err(PoolError::ImpossibleRequirement {
                     label: label.to_string(),
-                    reason: "no eligible roll can reach the requested value".to_string(),
+                    reason,
                 });
             }
         }
@@ -455,6 +534,32 @@ impl Pool {
     }
 }
 
+fn slot_for_mod_type(mod_type: ModType) -> Slot {
+    if mod_type == ModType::Prefix {
+        Slot::Prefix
+    } else {
+        Slot::Suffix
+    }
+}
+
+fn tier_for(
+    levels: &BTreeMap<(ModType, String), BTreeSet<i64>>,
+    mod_type: ModType,
+    group: &str,
+    level: i64,
+) -> u32 {
+    levels
+        .get(&(mod_type, group.to_string()))
+        .and_then(|levels| {
+            levels
+                .iter()
+                .rev()
+                .position(|candidate| *candidate == level)
+                .map(|position| position as u32 + 1)
+        })
+        .unwrap_or(1)
+}
+
 fn cumulative(entries: &[PoolMod]) -> Vec<f64> {
     let mut total = 0.0;
     entries
@@ -546,6 +651,38 @@ fn group_used(entry: &PoolMod, used_groups: &[&str]) -> bool {
     !entry.group.is_empty() && used_groups.contains(&entry.group.as_str())
 }
 
+fn step_prefix(step_name: Option<&str>) -> String {
+    step_name
+        .map(|name| format!("step \"{name}\": "))
+        .unwrap_or_default()
+}
+
+fn requirement_label(requirement: &Requirement, list: &str) -> String {
+    let slot = match requirement.slot {
+        Slot::Prefix => "prefix ",
+        Slot::Suffix => "suffix ",
+        Slot::Any => "",
+    };
+    let identity = requirement
+        .group
+        .as_deref()
+        .or(requirement.affix.as_deref())
+        .unwrap_or("unknown mod");
+    format!("{list} {slot}mod \"{identity}\"")
+}
+
+fn matches_base_mod(requirement: &Requirement, entry: &BaseModInfo) -> bool {
+    (requirement.slot == Slot::Any || requirement.slot == entry.slot)
+        && requirement
+            .group
+            .as_ref()
+            .is_none_or(|group| group == &entry.group)
+        && requirement
+            .affix
+            .as_ref()
+            .is_none_or(|affix| affix == &entry.affix)
+}
+
 fn matches_group_affix(requirement: &Requirement, entry: &PoolMod) -> bool {
     if let Some(group) = &requirement.group {
         if &entry.group != group {
@@ -560,26 +697,45 @@ fn matches_group_affix(requirement: &Requirement, entry: &PoolMod) -> bool {
     true
 }
 
-fn value_reachable(entry: &PoolMod, value_index: usize, min_value: Option<f64>) -> bool {
-    let Some(min_value) = min_value else {
-        return true;
-    };
+fn value_max(entry: &PoolMod, value_index: usize) -> Option<f64> {
     let mut index = 0usize;
     for line in &entry.stat_lines {
         for (min, max) in &line.ranges {
             if index == value_index {
-                return (*max).max(*min) >= min_value;
+                return Some((*max).max(*min));
             }
             index += 1;
         }
         for flat in &line.flat {
             if index == value_index {
-                return *flat >= min_value;
+                return Some(*flat);
             }
             index += 1;
         }
     }
-    false
+    None
+}
+
+fn value_reachable(
+    entry: &PoolMod,
+    value_index: usize,
+    min_value: Option<f64>,
+    average: bool,
+) -> bool {
+    let Some(min_value) = min_value else {
+        return true;
+    };
+    if average {
+        let Some(first) = value_max(entry, value_index) else {
+            return false;
+        };
+        let Some(second) = value_max(entry, value_index + 1) else {
+            return false;
+        };
+        (first + second) / 2.0 >= min_value
+    } else {
+        value_max(entry, value_index).is_some_and(|value| value >= min_value)
+    }
 }
 
 fn parse_stat_line(text: &str) -> StatLine {
@@ -1017,6 +1173,84 @@ mod tests {
     }
 
     #[test]
+    fn validation_message_explains_item_level_tier_gap() {
+        let mut plan = plan();
+        plan.base.item_level = 5;
+        plan.goal.required[0].slot = Slot::Prefix;
+        plan.goal.required[0].group = Some("Life".to_string());
+        plan.goal.required[0].min_tier = Some(1);
+        let pool = Pool::from_spec(&data(), &plan.base).unwrap();
+        let error = pool
+            .validate_goal(&plan.goal, (3, 3), Some("Alt spam"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "step \"Alt spam\": required prefix mod \"Life\": tier 1 or better requires item level 10 (current item level 5); best available: T2"
+        );
+    }
+
+    #[test]
+    fn validation_message_explains_missing_base_mod() {
+        let mut plan = plan();
+        plan.goal.required[0].slot = Slot::Prefix;
+        plan.goal.required[0].group = Some("DoesNotExist".to_string());
+        let pool = Pool::from_spec(&data(), &plan.base).unwrap();
+        let error = pool
+            .validate_goal(&plan.goal, (3, 3), Some("Alt spam"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "step \"Alt spam\": required prefix mod \"DoesNotExist\": is not available on this base"
+        );
+    }
+
+    #[test]
+    fn validation_message_explains_item_level_requirement() {
+        let mut data = data();
+        data.mods.push(test_mod(
+            "HighLife",
+            ModType::Prefix,
+            "HighLife",
+            "Hale",
+            95,
+            "+(100-110) to maximum Life",
+            1000,
+        ));
+        let mut plan = plan();
+        plan.base.item_level = 5;
+        plan.goal.required[0].slot = Slot::Prefix;
+        plan.goal.required[0].group = Some("HighLife".to_string());
+        let pool = Pool::from_spec(&data, &plan.base).unwrap();
+        let error = pool
+            .validate_goal(&plan.goal, (3, 3), Some("Alt spam"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "step \"Alt spam\": required prefix mod \"HighLife\": requires item level 95 (current item level 5)"
+        );
+    }
+
+    #[test]
+    fn validation_message_explains_value_requirement() {
+        let mut plan = plan();
+        plan.goal.required[0].slot = Slot::Prefix;
+        plan.goal.required[0].group = Some("Life".to_string());
+        plan.goal.required[0].min_value = Some(1_000.0);
+        let pool = Pool::from_spec(&data(), &plan.base).unwrap();
+        let error = pool
+            .validate_goal(&plan.goal, (3, 3), Some("Alt spam"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "step \"Alt spam\": required prefix mod \"Life\": cannot roll a value of at least 1000"
+        );
+    }
+
+    #[test]
     fn rejects_required_layout_that_cannot_fit_slots() {
         let mut plan = plan();
         plan.goal.required = (0..4)
@@ -1034,6 +1268,45 @@ mod tests {
             ..Requirement::default()
         }];
         assert!(Pool::from_plan(&data(), &plan).is_ok());
+    }
+
+    #[test]
+    fn average_value_reachability_uses_pair_maxima() {
+        let entry = PoolMod {
+            mod_id: "Test".to_string(),
+            slot: Slot::Prefix,
+            group: "AddedPhysicalDamage".to_string(),
+            affix: String::new(),
+            level: 1,
+            tier: 1,
+            weight: 1.0,
+            stat_lines: vec![StatLine {
+                template: "Adds # to # Physical Damage to Attacks".to_string(),
+                ranges: vec![(1.0, 5.0), (2.0, 6.0)],
+                flat: vec![],
+                unscalable: false,
+            }],
+        };
+        assert_eq!(value_max(&entry, 0), Some(5.0));
+        assert_eq!(value_max(&entry, 1), Some(6.0));
+        assert!(value_reachable(&entry, 0, Some(5.5), true));
+        assert!(!value_reachable(&entry, 0, Some(5.6), true));
+        assert!(value_reachable(&entry, 0, Some(5.0), false));
+        assert!(!value_reachable(&entry, 0, Some(5.1), false));
+    }
+
+    #[test]
+    fn low_item_level_keeps_true_tier_numbers() {
+        let mut spec = plan().base;
+        spec.item_level = 5;
+        let pool = Pool::from_spec(&data(), &spec).unwrap();
+        assert!(!pool.prefixes.iter().any(|entry| entry.mod_id == "Life1"));
+        let life2 = pool
+            .prefixes
+            .iter()
+            .find(|entry| entry.mod_id == "Life2")
+            .unwrap();
+        assert_eq!(life2.tier, 2);
     }
 
     #[test]

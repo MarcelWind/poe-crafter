@@ -217,7 +217,7 @@ impl<'a> Resolver<'a> {
         });
         let tier = game_tier.or_else(|| {
             if entry.mod_type.is_affix() && !suppress_estimated_tier {
-                self.estimate_tier(entry, base_tags, item.item_level)
+                self.estimate_tier(entry, base_tags)
             } else {
                 None
             }
@@ -406,12 +406,7 @@ impl<'a> Resolver<'a> {
         result
     }
 
-    fn estimate_tier(
-        &self,
-        entry: &Mod,
-        base_tags: &[String],
-        item_level: Option<u32>,
-    ) -> Option<u32> {
+    fn estimate_tier(&self, entry: &Mod, base_tags: &[String]) -> Option<u32> {
         if entry.group.is_empty() {
             return None;
         }
@@ -425,7 +420,6 @@ impl<'a> Resolver<'a> {
                     && peer.domain == entry.domain
                     && !peer.affix.is_empty()
                     && (base_tags.is_empty() || peer.spawns_on(base_tags))
-                    && item_level.is_none_or(|level| peer.level as u32 <= level)
             })
             .collect::<Vec<_>>();
         if peers.is_empty() {
@@ -647,6 +641,20 @@ mod tests {
         assert_eq!(matched.mod_id, "ColdRes");
         assert_eq!(matched.tier_source, TierSource::Estimated);
         assert!((matched.roll_percentiles[0] - 0.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn estimates_tier_from_full_ladder_at_low_item_level() {
+        let data = synthetic_data();
+        let resolver = Resolver::new(&data);
+        let item = parse_item(
+            "Rarity: Rare\nName\nPhantom Boots\n--------\nItem Level: 5\n--------\n10% increased Movement Speed\n",
+        );
+        let resolved = resolver.resolve_item(&item);
+        let matched = resolved.groups[0].matched.as_ref().unwrap();
+        assert_eq!(matched.mod_id, "Move1");
+        assert_eq!(matched.tier_source, TierSource::Estimated);
+        assert_eq!(matched.tier, Some(2));
     }
 
     #[test]

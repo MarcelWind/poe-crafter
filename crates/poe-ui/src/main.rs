@@ -3917,6 +3917,8 @@ impl BuilderState {
     fn load_plan(&mut self, plan: BuildPlan) {
         self.base_query.clear();
         self.active_step = 0;
+        let mut plan = plan;
+        let cleared_quality = normalize_quality_constraints(&mut plan);
         self.plan = plan;
         self.base_dirty = false;
         self.base_key = base_key(&self.plan);
@@ -3928,7 +3930,13 @@ impl BuilderState {
         }
         self.sync_base();
         self.output = "Loaded schema 2 plan.".to_string();
+        if cleared_quality > 0 {
+            self.output.push_str(&format!(
+                "\nCleared min_value on {cleared_quality} requirement(s) that also set min_tier."
+            ));
+        }
         self.rebuild_pool();
+        normalize_value_behaviors(&mut self.plan, self.pool.as_ref());
     }
 
     fn select_base_from_plan(&mut self) {
@@ -4447,25 +4455,21 @@ impl BuilderState {
             let mut step = self.plan.steps[index].clone();
             ui.push_id(("builder_step", index), |ui| {
                 egui::CollapsingHeader::new(format!("{}. {}", index + 1, step.name))
+                    .id_salt(("builder_step_header", index))
                     .default_open(index == self.active_step)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             ui.label("Name");
-                            ui.text_edit_singleline(&mut step.name);
-                            if ui
-                                .selectable_label(self.active_step == index, "Edit mods")
-                                .clicked()
-                            {
-                                self.active_step = index;
-                            }
-                            if ui.button("Remove").clicked() {
-                                remove_step = Some(index);
-                            }
-                        });
-                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut step.name)
+                                    .id_salt(("builder_step_name", index))
+                                    .desired_width(110.0),
+                            );
                             ui.label("Action");
                             egui::ComboBox::from_id_salt(("builder_action", index))
                                 .selected_text(step.action.label())
+                                .width(100.0)
                                 .show_ui(ui, |ui| {
                                     for action in all_step_actions() {
                                         ui.selectable_value(
@@ -4478,6 +4482,7 @@ impl BuilderState {
                             ui.label("On fail");
                             egui::ComboBox::from_id_salt(("builder_fail", index))
                                 .selected_text(format!("{:?}", step.on_fail))
+                                .width(70.0)
                                 .show_ui(ui, |ui| {
                                     ui.selectable_value(
                                         &mut step.on_fail,
@@ -4491,12 +4496,11 @@ impl BuilderState {
                                     );
                                     ui.selectable_value(&mut step.on_fail, OnFail::Abort, "abort");
                                 });
-                        });
-                        if step.action == StepAction::AltAug {
-                            ui.horizontal(|ui| {
+                            if step.action == StepAction::AltAug {
                                 ui.label("Augment");
                                 egui::ComboBox::from_id_salt(("builder_aug", index))
                                     .selected_text(format!("{:?}", step.augment))
+                                    .width(80.0)
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(
                                             &mut step.augment,
@@ -4514,9 +4518,12 @@ impl BuilderState {
                                             "always",
                                         );
                                     });
-                            });
-                        }
-                        edit_goal(ui, &mut step.goal);
+                            }
+                            if ui.button("Remove").clicked() {
+                                remove_step = Some(index);
+                            }
+                        });
+                        edit_goal(ui, &mut step.goal, self.pool.as_ref());
                     });
             });
             self.plan.steps[index] = step;
@@ -4636,24 +4643,36 @@ impl BuilderState {
                         ui.separator();
                     }
                     for group in groups.iter().take(50) {
-                        egui::CollapsingHeader::new(group.text.as_str())
+                        let selection = group.tiers.first().map(|entry| ModSelection {
+                            slot: entry.slot,
+                            group: entry.group.clone(),
+                            affix: entry.affix.clone(),
+                            tier: entry.tier,
+                        });
+                        let selected = selection.as_ref().and_then(|selection| {
+                            active_goal
+                                .as_ref()
+                                .and_then(|goal| find_selected_mod(goal, selection))
+                        });
+                        let header_text = if selected.is_some() {
+                            format!("\u{2713} {}", group.text)
+                        } else {
+                            group.text.clone()
+                        };
+                        egui::CollapsingHeader::new(header_text.as_str())
                             .id_salt(("builder_mod_group", group.key.as_str()))
                             .show(ui, |ui| {
                                 for entry in &group.tiers {
+                                    let accepted = tier_is_accepted(selected.as_ref(), entry.tier);
                                     if ui
-                                        .selectable_label(false, pool_mod_tier_label(entry))
+                                        .selectable_label(accepted, pool_mod_tier_label(entry))
                                         .clicked()
                                     {
-                                        chosen = Some(ModChoice::Requirement(Requirement {
+                                        chosen = Some(ModChoice::Tier(ModSelection {
                                             slot: entry.slot,
-                                            group: Some(entry.group.clone()),
-                                            affix: None,
-                                            min_tier: Some(entry.tier),
-                                            min_value: None,
-                                            min_percentile: None,
-                                            value_index: 0,
-                                            weight: 1,
-                                            label: None,
+                                            group: entry.group.clone(),
+                                            affix: entry.affix.clone(),
+                                            tier: entry.tier,
                                         }));
                                     }
                                 }
@@ -4666,17 +4685,14 @@ impl BuilderState {
         if let Some(choice) = chosen {
             if let Some(step) = self.plan.steps.get_mut(self.active_step) {
                 match choice {
-                    ModChoice::Requirement(requirement) => {
-                        let goal = &mut step.goal;
-                        if self.mod_weighted {
-                            goal.weighted.push(requirement);
-                        } else {
-                            goal.required.push(requirement);
-                        }
+                    ModChoice::Tier(selection) => {
+                        upsert_tier_selection(&mut step.goal, &selection, self.mod_weighted);
                     }
                     ModChoice::Count(kind) => {
                         let goal = &mut step.goal;
-                        if kind.get(goal).is_none() {
+                        if kind.get(goal).is_some() {
+                            kind.set(goal, None);
+                        } else {
                             kind.set(goal, Some(1));
                         }
                     }
@@ -4751,8 +4767,16 @@ impl CountKind {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ModSelection {
+    slot: Slot,
+    group: String,
+    affix: String,
+    tier: u32,
+}
+
 enum ModChoice {
-    Requirement(Requirement),
+    Tier(ModSelection),
     Count(CountKind),
 }
 
@@ -4768,6 +4792,59 @@ fn all_step_actions() -> [StepAction; 9] {
         StepAction::ScourAlch,
         StepAction::Chaos,
     ]
+}
+
+fn normalize_quality_constraints(plan: &mut BuildPlan) -> usize {
+    let mut cleared = 0;
+    for step in &mut plan.steps {
+        for requirement in step
+            .goal
+            .required
+            .iter_mut()
+            .chain(step.goal.weighted.iter_mut())
+        {
+            if requirement.min_tier.is_some() && requirement.min_value.is_some() {
+                requirement.min_value = None;
+                requirement.value_average = false;
+                cleared += 1;
+            }
+        }
+    }
+    cleared
+}
+
+fn normalize_value_behaviors(plan: &mut BuildPlan, pool: Option<&Pool>) {
+    let Some(pool) = pool else {
+        return;
+    };
+    for step in &mut plan.steps {
+        for requirement in step
+            .goal
+            .required
+            .iter_mut()
+            .chain(step.goal.weighted.iter_mut())
+        {
+            if requirement.min_value.is_none() {
+                continue;
+            }
+            let Some(entry) = matching_pool_mod(requirement, Some(pool)) else {
+                continue;
+            };
+            match value_behavior(entry) {
+                ValueBehavior::First { index } => {
+                    requirement.value_index = index;
+                    requirement.value_average = false;
+                }
+                ValueBehavior::Average { first } => {
+                    requirement.value_index = first;
+                    requirement.value_average = true;
+                }
+                ValueBehavior::Index => {
+                    requirement.value_average = false;
+                }
+            }
+        }
+    }
 }
 
 fn base_key(plan: &BuildPlan) -> String {
@@ -4842,36 +4919,336 @@ fn pool_mod_tier_label(entry: &PoolMod) -> String {
     label
 }
 
-fn optional_u32(ui: &mut egui::Ui, label: &str, value: &mut Option<u32>, default: u32) {
-    ui.horizontal(|ui| {
-        let mut enabled = value.is_some();
-        if ui.checkbox(&mut enabled, label).changed() {
-            *value = enabled.then_some(default);
-        }
-        if let Some(value) = value {
-            ui.add(egui::DragValue::new(value).range(1..=1_000));
-        }
-    });
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QualityMode {
+    Any,
+    Tier,
+    Value,
 }
 
-fn optional_f64(ui: &mut egui::Ui, label: &str, value: &mut Option<f64>, default: f64) {
-    ui.horizontal(|ui| {
-        let mut enabled = value.is_some();
-        if ui.checkbox(&mut enabled, label).changed() {
-            *value = enabled.then_some(default);
+impl QualityMode {
+    fn from_requirement(requirement: &Requirement) -> Self {
+        if requirement.min_tier.is_some() {
+            Self::Tier
+        } else if requirement.min_value.is_some() {
+            Self::Value
+        } else {
+            Self::Any
         }
-        if let Some(value) = value {
-            ui.add(egui::DragValue::new(value).speed(1.0));
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            QualityMode::Any => "Any",
+            QualityMode::Tier => "Tier",
+            QualityMode::Value => "Value",
         }
-    });
+    }
+
+    fn apply(self, requirement: &mut Requirement) {
+        match self {
+            QualityMode::Any => {
+                requirement.min_tier = None;
+                requirement.min_value = None;
+                requirement.min_percentile = None;
+                requirement.value_average = false;
+            }
+            QualityMode::Tier => {
+                requirement.min_value = None;
+                requirement.min_percentile = None;
+                requirement.value_average = false;
+                if requirement.min_tier.is_none() {
+                    requirement.min_tier = Some(1);
+                }
+            }
+            QualityMode::Value => {
+                requirement.min_tier = None;
+                requirement.min_percentile = None;
+                if requirement.min_value.is_none() {
+                    requirement.min_value = Some(1.0);
+                }
+            }
+        }
+    }
 }
 
-fn edit_goal(ui: &mut egui::Ui, goal: &mut Goal) {
-    ui.separator();
-    ui.label("Required");
-    edit_count_requirements(ui, goal);
-    edit_requirement_rows(ui, &mut goal.required, false);
-    edit_requirements(ui, "Weighted", &mut goal.weighted, true);
+fn read_only_textbox(ui: &mut egui::Ui, text: &str, width: f32, hover: &str) {
+    let mut text = text.to_owned();
+    ui.add(
+        egui::TextEdit::singleline(&mut text)
+            .desired_width(width)
+            .interactive(false),
+    )
+    .on_hover_text(hover);
+}
+
+fn requirement_identity(requirement: &Requirement) -> String {
+    requirement
+        .group
+        .clone()
+        .or_else(|| requirement.affix.clone())
+        .unwrap_or_default()
+}
+
+fn requirement_matches_pool_mod(requirement: &Requirement, entry: &PoolMod) -> bool {
+    (requirement.slot == Slot::Any || requirement.slot == entry.slot)
+        && requirement
+            .group
+            .as_ref()
+            .is_none_or(|group| group == &entry.group)
+        && requirement
+            .affix
+            .as_ref()
+            .is_none_or(|affix| affix == &entry.affix)
+}
+
+fn matching_pool_mod<'a>(requirement: &Requirement, pool: Option<&'a Pool>) -> Option<&'a PoolMod> {
+    if requirement.group.is_none() && requirement.affix.is_none() {
+        return None;
+    }
+    let pool = pool?;
+    let matching = pool
+        .candidates(requirement.slot)
+        .into_iter()
+        .filter(|entry| requirement_matches_pool_mod(requirement, entry))
+        .collect::<Vec<_>>();
+    if let Some(tier) = requirement.min_tier {
+        if let Some(entry) = matching.iter().copied().find(|entry| entry.tier == tier) {
+            return Some(entry);
+        }
+    }
+    matching.into_iter().min_by_key(|entry| entry.tier)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SelectedMod {
+    tier: Option<u32>,
+}
+
+fn requirement_matches_selection(requirement: &Requirement, selection: &ModSelection) -> bool {
+    let slot_ok = requirement.slot == Slot::Any || requirement.slot == selection.slot;
+    let identity_ok = match (&requirement.group, &requirement.affix) {
+        (Some(group), _) => group == &selection.group,
+        (None, Some(affix)) => affix == &selection.affix,
+        (None, None) => false,
+    };
+    slot_ok && identity_ok
+}
+
+fn find_selected_mod(goal: &Goal, selection: &ModSelection) -> Option<SelectedMod> {
+    if let Some(requirement) = goal
+        .required
+        .iter()
+        .find(|requirement| requirement_matches_selection(requirement, selection))
+    {
+        return Some(SelectedMod {
+            tier: requirement.min_tier,
+        });
+    }
+    goal.weighted
+        .iter()
+        .find(|requirement| requirement_matches_selection(requirement, selection))
+        .map(|requirement| SelectedMod {
+            tier: requirement.min_tier,
+        })
+}
+
+fn tier_is_accepted(selected: Option<&SelectedMod>, tier: u32) -> bool {
+    selected.is_some_and(|selected| selected.tier.is_some_and(|min_tier| tier <= min_tier))
+}
+
+fn apply_tier_selection(requirement: &mut Requirement, selection: &ModSelection) {
+    requirement.slot = selection.slot;
+    requirement.group = Some(selection.group.clone());
+    requirement.affix = None;
+    requirement.min_tier = Some(selection.tier);
+    requirement.min_value = None;
+    requirement.min_percentile = None;
+    requirement.value_index = 0;
+    requirement.value_average = false;
+}
+
+fn remove_duplicate_matches(
+    requirements: &mut Vec<Requirement>,
+    selection: &ModSelection,
+    keep: Option<usize>,
+) {
+    let mut index = requirements.len();
+    while index > 0 {
+        index -= 1;
+        if keep != Some(index) && requirement_matches_selection(&requirements[index], selection) {
+            requirements.remove(index);
+        }
+    }
+}
+
+fn upsert_tier_selection(goal: &mut Goal, selection: &ModSelection, target_weighted: bool) -> bool {
+    let target_same_tier = if target_weighted {
+        goal.weighted.iter().any(|requirement| {
+            requirement_matches_selection(requirement, selection)
+                && requirement.min_tier == Some(selection.tier)
+        })
+    } else {
+        goal.required.iter().any(|requirement| {
+            requirement_matches_selection(requirement, selection)
+                && requirement.min_tier == Some(selection.tier)
+        })
+    };
+    if target_same_tier {
+        goal.required
+            .retain(|requirement| !requirement_matches_selection(requirement, selection));
+        goal.weighted
+            .retain(|requirement| !requirement_matches_selection(requirement, selection));
+        return false;
+    }
+
+    if target_weighted {
+        if let Some(index) = goal
+            .weighted
+            .iter()
+            .position(|requirement| requirement_matches_selection(requirement, selection))
+        {
+            apply_tier_selection(&mut goal.weighted[index], selection);
+            goal.required
+                .retain(|requirement| !requirement_matches_selection(requirement, selection));
+            remove_duplicate_matches(&mut goal.weighted, selection, Some(index));
+            return true;
+        }
+    } else if let Some(index) = goal
+        .required
+        .iter()
+        .position(|requirement| requirement_matches_selection(requirement, selection))
+    {
+        apply_tier_selection(&mut goal.required[index], selection);
+        goal.weighted
+            .retain(|requirement| !requirement_matches_selection(requirement, selection));
+        remove_duplicate_matches(&mut goal.required, selection, Some(index));
+        return true;
+    }
+
+    let mut requirement = if target_weighted {
+        goal.required
+            .iter()
+            .find(|requirement| requirement_matches_selection(requirement, selection))
+            .cloned()
+    } else {
+        goal.weighted
+            .iter()
+            .find(|requirement| requirement_matches_selection(requirement, selection))
+            .cloned()
+    }
+    .unwrap_or_default();
+
+    goal.required
+        .retain(|requirement| !requirement_matches_selection(requirement, selection));
+    goal.weighted
+        .retain(|requirement| !requirement_matches_selection(requirement, selection));
+    apply_tier_selection(&mut requirement, selection);
+    if target_weighted {
+        goal.weighted.push(requirement);
+    } else {
+        goal.required.push(requirement);
+    }
+    true
+}
+
+fn mod_value_options(entry: &PoolMod) -> Vec<(usize, String)> {
+    let mut options = Vec::new();
+    let mut index = 0;
+    for line in &entry.stat_lines {
+        let count = line.ranges.len() + line.flat.len();
+        for ordinal in 0..count {
+            let base = if line.template.trim().is_empty() {
+                format!("Value {}", index + 1)
+            } else {
+                line.template.clone()
+            };
+            let label = if count > 1 {
+                format!("{base} [{}]", ordinal + 1)
+            } else {
+                base
+            };
+            options.push((index, label));
+            index += 1;
+        }
+    }
+    options
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValueBehavior {
+    Index,
+    First { index: usize },
+    Average { first: usize },
+}
+
+fn value_behavior(entry: &PoolMod) -> ValueBehavior {
+    let mut value_start = 0usize;
+    let mut average = None;
+    let mut first_defense = None;
+    let mut first_physical = None;
+    let mut has_stun = false;
+    let mut has_accuracy = false;
+
+    for line in &entry.stat_lines {
+        let count = line.ranges.len() + line.flat.len();
+        let lower = line.template.to_ascii_lowercase();
+        let is_added_damage = count == 2
+            && (lower.starts_with("adds ") || lower.contains(" added "))
+            && lower.contains("damage");
+        if average.is_none() && is_added_damage {
+            average = Some(value_start);
+        }
+        if lower.contains("stun and block recovery") {
+            has_stun = true;
+        } else if count > 0 && first_defense.is_none() {
+            first_defense = Some(value_start);
+        }
+        if lower.contains("physical damage") && count > 0 && first_physical.is_none() {
+            first_physical = Some(value_start);
+        }
+        if lower.contains("accuracy rating") {
+            has_accuracy = true;
+        }
+        value_start += count;
+    }
+
+    if let Some(first) = average {
+        return ValueBehavior::Average { first };
+    }
+    if has_stun {
+        if let Some(index) = first_defense {
+            return ValueBehavior::First { index };
+        }
+    }
+    if has_accuracy {
+        if let Some(index) = first_physical {
+            return ValueBehavior::First { index };
+        }
+    }
+    ValueBehavior::Index
+}
+
+fn requirement_slot_label(slot: Slot) -> &'static str {
+    match slot {
+        Slot::Prefix => "Prefix",
+        Slot::Suffix => "Suffix",
+        Slot::Any => "Any",
+    }
+}
+
+fn edit_goal(ui: &mut egui::Ui, goal: &mut Goal, pool: Option<&Pool>) {
+    let has_required =
+        !goal.required.is_empty() || CountKind::ALL.iter().any(|kind| kind.get(goal).is_some());
+    if has_required {
+        ui.separator();
+        ui.label("Required");
+        edit_count_requirements(ui, goal);
+        edit_requirement_rows(ui, &mut goal.required, false, pool);
+    }
+    if !goal.weighted.is_empty() {
+        edit_requirements(ui, "Weighted", &mut goal.weighted, true, pool);
+    }
     ui.horizontal_wrapped(|ui| {
         ui.label("Min score");
         ui.add(egui::DragValue::new(&mut goal.min_score).range(0..=1000));
@@ -4906,49 +5283,131 @@ fn edit_requirements(
     title: &str,
     requirements: &mut Vec<Requirement>,
     weighted: bool,
+    pool: Option<&Pool>,
 ) {
     ui.separator();
     ui.label(title);
-    edit_requirement_rows(ui, requirements, weighted);
+    edit_requirement_rows(ui, requirements, weighted, pool);
 }
 
-fn edit_requirement_rows(ui: &mut egui::Ui, requirements: &mut Vec<Requirement>, weighted: bool) {
+fn edit_requirement_rows(
+    ui: &mut egui::Ui,
+    requirements: &mut Vec<Requirement>,
+    weighted: bool,
+    pool: Option<&Pool>,
+) {
     let mut remove = None;
     for (index, requirement) in requirements.iter_mut().enumerate() {
+        let entry = matching_pool_mod(requirement, pool);
+        let mod_text = entry
+            .map(pool_mod_text)
+            .unwrap_or_else(|| requirement_identity(requirement));
+        let identity = requirement_identity(requirement);
         ui.push_id((weighted, index), |ui| {
             ui.horizontal(|ui| {
-                ui.label(format!("{}. Slot", index + 1));
-                egui::ComboBox::from_id_salt((weighted, index, "slot"))
-                    .selected_text(format!("{:?}", requirement.slot))
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(format!("{}.", index + 1));
+                read_only_textbox(
+                    ui,
+                    requirement_slot_label(requirement.slot),
+                    48.0,
+                    "Mod slot",
+                );
+                read_only_textbox(ui, &mod_text, 150.0, &identity);
+                ui.add_space(6.0);
+
+                let mut mode = QualityMode::from_requirement(requirement);
+                egui::ComboBox::from_id_salt((weighted, index, "quality"))
+                    .selected_text(mode.label())
+                    .width(64.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut requirement.slot, Slot::Prefix, "prefix");
-                        ui.selectable_value(&mut requirement.slot, Slot::Suffix, "suffix");
-                        ui.selectable_value(&mut requirement.slot, Slot::Any, "any");
+                        ui.selectable_value(&mut mode, QualityMode::Any, "Any");
+                        ui.selectable_value(&mut mode, QualityMode::Tier, "Tier");
+                        ui.selectable_value(&mut mode, QualityMode::Value, "Value");
                     });
-                ui.label("Group");
-                let mut group = requirement.group.clone().unwrap_or_default();
-                if ui
-                    .add(egui::TextEdit::singleline(&mut group).desired_width(130.0))
-                    .changed()
-                {
-                    requirement.group = (!group.is_empty()).then_some(group);
+                if mode != QualityMode::from_requirement(requirement) {
+                    mode.apply(requirement);
                 }
-                ui.label("Affix");
-                let mut affix = requirement.affix.clone().unwrap_or_default();
-                if ui
-                    .add(egui::TextEdit::singleline(&mut affix).desired_width(110.0))
-                    .changed()
-                {
-                    requirement.affix = (!affix.is_empty()).then_some(affix);
+
+                match mode {
+                    QualityMode::Any => {}
+                    QualityMode::Tier => {
+                        let mut tier = requirement.min_tier.unwrap_or(1);
+                        if ui
+                            .add(egui::DragValue::new(&mut tier).range(1..=1_000))
+                            .changed()
+                        {
+                            requirement.min_tier = Some(tier);
+                        }
+                    }
+                    QualityMode::Value => {
+                        let mut value = requirement.min_value.unwrap_or(1.0);
+                        if ui
+                            .add(egui::DragValue::new(&mut value).speed(1.0))
+                            .changed()
+                        {
+                            requirement.min_value = Some(value);
+                        }
+                        match entry.map(value_behavior).unwrap_or(ValueBehavior::Index) {
+                            ValueBehavior::First { index } => {
+                                requirement.value_index = index;
+                                requirement.value_average = false;
+                            }
+                            ValueBehavior::Average { first } => {
+                                requirement.value_index = first;
+                                requirement.value_average = true;
+                                ui.label("avg");
+                            }
+                            ValueBehavior::Index => {
+                                requirement.value_average = false;
+                                if let Some(entry) = entry {
+                                    let options = mod_value_options(entry);
+                                    if options.len() > 1 {
+                                        if requirement.value_index >= options.len() {
+                                            requirement.value_index = 0;
+                                        }
+                                        let selected = options
+                                            .get(requirement.value_index)
+                                            .map(|(_, label)| label.clone())
+                                            .unwrap_or_else(|| {
+                                                format!("Value {}", requirement.value_index + 1)
+                                            });
+                                        egui::ComboBox::from_id_salt((
+                                            weighted,
+                                            index,
+                                            "value_index",
+                                        ))
+                                        .selected_text(selected)
+                                        .width(150.0)
+                                        .show_ui(
+                                            ui,
+                                            |ui| {
+                                                for (value_index, label) in &options {
+                                                    ui.selectable_value(
+                                                        &mut requirement.value_index,
+                                                        *value_index,
+                                                        label,
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    } else {
+                                        requirement.value_index = 0;
+                                    }
+                                } else {
+                                    ui.label("Idx");
+                                    ui.add(
+                                        egui::DragValue::new(&mut requirement.value_index)
+                                            .range(0..=8),
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
-                optional_u32(ui, "Tier <=", &mut requirement.min_tier, 1);
-            });
-            ui.horizontal_wrapped(|ui| {
-                optional_f64(ui, "Value >=", &mut requirement.min_value, 1.0);
-                ui.label("Value index");
-                ui.add(egui::DragValue::new(&mut requirement.value_index).range(0..=8));
+
                 if weighted {
-                    ui.label("Weight");
+                    ui.label("W");
                     ui.add(egui::DragValue::new(&mut requirement.weight).range(1..=100));
                 }
                 if ui.button("Remove").clicked() {
@@ -5957,5 +6416,211 @@ mod tests {
             evaluation_summary(Some(&evaluation(3, 1, 1, 2, true))),
             "score 3, 1/1 required, satisfied"
         );
+    }
+
+    #[test]
+    fn quality_mode_keeps_constraints_exclusive() {
+        let mut requirement = Requirement {
+            min_tier: Some(2),
+            min_value: Some(80.0),
+            min_percentile: Some(0.5),
+            value_average: true,
+            ..Requirement::default()
+        };
+        QualityMode::Value.apply(&mut requirement);
+        assert_eq!(requirement.min_tier, None);
+        assert_eq!(requirement.min_value, Some(80.0));
+        assert_eq!(requirement.min_percentile, None);
+
+        QualityMode::Tier.apply(&mut requirement);
+        assert_eq!(requirement.min_value, None);
+        assert_eq!(requirement.min_tier, Some(1));
+        assert_eq!(requirement.min_percentile, None);
+        assert!(!requirement.value_average);
+
+        QualityMode::Any.apply(&mut requirement);
+        assert_eq!(requirement.min_tier, None);
+        assert_eq!(requirement.min_value, None);
+        assert_eq!(requirement.min_percentile, None);
+        assert!(!requirement.value_average);
+    }
+
+    #[test]
+    fn requirement_identity_falls_back_to_affix() {
+        let grouped = Requirement {
+            group: Some("IncreasedLife".to_string()),
+            affix: Some("Hale".to_string()),
+            ..Requirement::default()
+        };
+        assert_eq!(requirement_identity(&grouped), "IncreasedLife");
+
+        let affix_only = Requirement {
+            affix: Some("Hale".to_string()),
+            ..Requirement::default()
+        };
+        assert_eq!(requirement_identity(&affix_only), "Hale");
+    }
+
+    #[test]
+    fn requirement_matching_uses_slot_group_and_affix() {
+        let entry = pool_mod(
+            "#% to Global Critical Strike Multiplier",
+            "of Fury",
+            3,
+            &[(25.0, 29.0)],
+        );
+        let mut requirement = Requirement {
+            slot: Slot::Suffix,
+            group: Some("CriticalStrikeMultiplier".to_string()),
+            ..Requirement::default()
+        };
+        assert!(requirement_matches_pool_mod(&requirement, &entry));
+
+        requirement.slot = Slot::Prefix;
+        assert!(!requirement_matches_pool_mod(&requirement, &entry));
+
+        requirement.slot = Slot::Suffix;
+        requirement.affix = Some("of Testing".to_string());
+        assert!(!requirement_matches_pool_mod(&requirement, &entry));
+    }
+
+    #[test]
+    fn mod_value_options_label_each_value() {
+        let mut entry = pool_mod(
+            "# to # Physical Damage",
+            "of Testing",
+            1,
+            &[(1.0, 2.0), (3.0, 4.0)],
+        );
+        entry.stat_lines[0].flat.push(5.0);
+
+        let options = mod_value_options(&entry);
+        assert_eq!(
+            options.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(options[0].1, "# to # Physical Damage [1]");
+        assert_eq!(options[2].1, "# to # Physical Damage [3]");
+    }
+
+    fn pool_mod_lines(lines: &[(&str, &[(f64, f64)])]) -> PoolMod {
+        PoolMod {
+            mod_id: "Test".to_string(),
+            slot: Slot::Prefix,
+            group: "TestGroup".to_string(),
+            affix: "of Testing".to_string(),
+            level: 1,
+            tier: 1,
+            weight: 1000.0,
+            stat_lines: lines
+                .iter()
+                .map(|(template, ranges)| poe_craft::StatLine {
+                    template: template.to_string(),
+                    ranges: ranges.to_vec(),
+                    flat: vec![],
+                    unscalable: false,
+                })
+                .collect(),
+        }
+    }
+
+    fn selection(group: &str, tier: u32) -> ModSelection {
+        ModSelection {
+            slot: Slot::Prefix,
+            group: group.to_string(),
+            affix: "of Testing".to_string(),
+            tier,
+        }
+    }
+
+    #[test]
+    fn tier_selection_replaces_moves_and_toggles() {
+        let mut goal = Goal::default();
+        let tier1 = selection("Life", 1);
+        assert!(upsert_tier_selection(&mut goal, &tier1, false));
+        assert_eq!(goal.required.len(), 1);
+        assert_eq!(goal.required[0].min_tier, Some(1));
+
+        let tier2 = selection("Life", 2);
+        assert!(upsert_tier_selection(&mut goal, &tier2, false));
+        assert_eq!(goal.required.len(), 1);
+        assert_eq!(goal.required[0].min_tier, Some(2));
+
+        assert!(upsert_tier_selection(&mut goal, &tier2, true));
+        assert!(goal.required.is_empty());
+        assert_eq!(goal.weighted.len(), 1);
+        assert_eq!(goal.weighted[0].min_tier, Some(2));
+
+        assert!(!upsert_tier_selection(&mut goal, &tier2, true));
+        assert!(goal.weighted.is_empty());
+    }
+
+    #[test]
+    fn untiered_selection_converts_to_tier() {
+        let mut goal = Goal::default();
+        goal.required.push(Requirement {
+            slot: Slot::Prefix,
+            group: Some("Life".to_string()),
+            min_value: Some(10.0),
+            value_index: 1,
+            value_average: true,
+            ..Requirement::default()
+        });
+        let tier2 = selection("Life", 2);
+        assert!(upsert_tier_selection(&mut goal, &tier2, false));
+        assert_eq!(goal.required.len(), 1);
+        assert_eq!(goal.required[0].min_tier, Some(2));
+        assert_eq!(goal.required[0].min_value, None);
+        assert_eq!(goal.required[0].value_index, 0);
+        assert!(!goal.required[0].value_average);
+    }
+
+    #[test]
+    fn tier_highlight_covers_accepted_lower_tiers() {
+        let selected = SelectedMod { tier: Some(4) };
+        for tier in 1..=4 {
+            assert!(tier_is_accepted(Some(&selected), tier));
+        }
+        assert!(!tier_is_accepted(Some(&selected), 5));
+
+        let untiered = SelectedMod { tier: None };
+        assert!(!tier_is_accepted(Some(&untiered), 1));
+        assert!(!tier_is_accepted(None, 1));
+    }
+
+    #[test]
+    fn value_behavior_detects_special_mods() {
+        let armor = pool_mod_lines(&[
+            ("% increased Armour", &[(6.0, 13.0)]),
+            ("% increased Stun and Block Recovery", &[(6.0, 7.0)]),
+        ]);
+        assert_eq!(value_behavior(&armor), ValueBehavior::First { index: 0 });
+
+        let weapon = pool_mod_lines(&[
+            ("% increased Physical Damage", &[(15.0, 19.0)]),
+            ("# to Accuracy Rating", &[(16.0, 20.0)]),
+        ]);
+        assert_eq!(value_behavior(&weapon), ValueBehavior::First { index: 0 });
+
+        let added = pool_mod_lines(&[(
+            "Adds # to # Physical Damage to Attacks",
+            &[(1.0, 2.0), (4.0, 5.0)],
+        )]);
+        assert_eq!(value_behavior(&added), ValueBehavior::Average { first: 0 });
+
+        let added_after_resistance = pool_mod_lines(&[
+            ("# to Fire Resistance", &[(46.0, 48.0)]),
+            ("# to # added Fire Damage", &[(45.0, 52.0), (75.0, 78.0)]),
+        ]);
+        assert_eq!(
+            value_behavior(&added_after_resistance),
+            ValueBehavior::Average { first: 1 }
+        );
+
+        let light_radius = pool_mod_lines(&[
+            ("# to Accuracy Rating", &[(10.0, 20.0)]),
+            ("% increased Light Radius", &[(10.0, 15.0)]),
+        ]);
+        assert_eq!(value_behavior(&light_radius), ValueBehavior::Index);
     }
 }
