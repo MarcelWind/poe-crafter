@@ -4574,7 +4574,11 @@ impl BuilderState {
                     ui.selectable_value(&mut self.mod_slot, Slot::Suffix, "suffix");
                     ui.selectable_value(&mut self.mod_slot, Slot::Any, "any");
                 });
-            ui.checkbox(&mut self.mod_weighted, "Weighted");
+            let weighted = self.mod_weighted;
+            ui.checkbox(
+                &mut self.mod_weighted,
+                if weighted { "Weighted" } else { "Required" },
+            );
         });
         let active_goal = self
             .plan
@@ -4974,10 +4978,10 @@ impl QualityMode {
 
 fn read_only_textbox(ui: &mut egui::Ui, text: &str, width: f32, hover: &str) {
     let mut text = text.to_owned();
-    ui.add(
-        egui::TextEdit::singleline(&mut text)
-            .desired_width(width)
-            .interactive(false),
+    let height = ui.spacing().interact_size.y.max(20.0);
+    ui.add_sized(
+        [width, height],
+        egui::TextEdit::singleline(&mut text).interactive(false),
     )
     .on_hover_text(hover);
 }
@@ -5237,6 +5241,17 @@ fn requirement_slot_label(slot: Slot) -> &'static str {
     }
 }
 
+const REQ_INDEX_WIDTH: f32 = 28.0;
+const REQ_SLOT_WIDTH: f32 = 48.0;
+const REQ_TEXT_WIDTH: f32 = 150.0;
+const REQ_QUALITY_WIDTH: f32 = 64.0;
+const REQ_VALUE_WIDTH: f32 = 60.0;
+const REQ_AVG_WIDTH: f32 = 30.0;
+const REQ_IDX_WIDTH: f32 = 84.0;
+const REQ_VALUE_SELECTOR_WIDTH: f32 = 150.0;
+const REQ_WEIGHT_LABEL_WIDTH: f32 = 80.0;
+const REQ_WEIGHT_FIELD_WIDTH: f32 = 50.0;
+
 fn edit_goal(ui: &mut egui::Ui, goal: &mut Goal, pool: Option<&Pool>) {
     let has_required =
         !goal.required.is_empty() || CountKind::ALL.iter().any(|kind| kind.get(goal).is_some());
@@ -5247,12 +5262,71 @@ fn edit_goal(ui: &mut egui::Ui, goal: &mut Goal, pool: Option<&Pool>) {
         edit_requirement_rows(ui, &mut goal.required, false, pool);
     }
     if !goal.weighted.is_empty() {
-        edit_requirements(ui, "Weighted", &mut goal.weighted, true, pool);
+        ui.separator();
+        ui.label(egui::RichText::new("Weighted").strong());
+        let (value_width, extra_width) = {
+            let first = &goal.weighted[0];
+            (
+                requirement_value_width(first),
+                requirement_extra_width(first, matching_pool_mod(first, pool)),
+            )
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let height = ui.spacing().interact_size.y;
+            ui.allocate_space(egui::vec2(REQ_INDEX_WIDTH, height));
+            ui.allocate_space(egui::vec2(REQ_SLOT_WIDTH, height));
+            ui.allocate_space(egui::vec2(REQ_TEXT_WIDTH, height));
+            ui.allocate_space(egui::vec2(REQ_QUALITY_WIDTH, height));
+            if value_width > 0.0 {
+                ui.allocate_space(egui::vec2(value_width, height));
+            }
+            if extra_width > 0.0 {
+                ui.allocate_space(egui::vec2(extra_width, height));
+            }
+            ui.allocate_ui_with_layout(
+                egui::vec2(REQ_WEIGHT_LABEL_WIDTH, height),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.label("Min Weight");
+                },
+            );
+            ui.add_sized(
+                [REQ_WEIGHT_FIELD_WIDTH, height],
+                egui::DragValue::new(&mut goal.min_score).range(0..=1000),
+            );
+        });
+        edit_requirement_rows(ui, &mut goal.weighted, true, pool);
     }
-    ui.horizontal_wrapped(|ui| {
-        ui.label("Min score");
-        ui.add(egui::DragValue::new(&mut goal.min_score).range(0..=1000));
-    });
+}
+
+fn requirement_value_width(requirement: &Requirement) -> f32 {
+    if QualityMode::from_requirement(requirement) == QualityMode::Any {
+        0.0
+    } else {
+        REQ_VALUE_WIDTH
+    }
+}
+
+fn requirement_extra_width(requirement: &Requirement, entry: Option<&PoolMod>) -> f32 {
+    match QualityMode::from_requirement(requirement) {
+        QualityMode::Any | QualityMode::Tier => 0.0,
+        QualityMode::Value => match entry.map(value_behavior).unwrap_or(ValueBehavior::Index) {
+            ValueBehavior::First { .. } => 0.0,
+            ValueBehavior::Average { .. } => REQ_AVG_WIDTH,
+            ValueBehavior::Index => {
+                if let Some(entry) = entry {
+                    if mod_value_options(entry).len() > 1 {
+                        REQ_VALUE_SELECTOR_WIDTH
+                    } else {
+                        0.0
+                    }
+                } else {
+                    REQ_IDX_WIDTH
+                }
+            }
+        },
+    }
 }
 
 /// Pseudo-mod rows for the selected count constraints. They live in the
@@ -5278,18 +5352,6 @@ fn edit_count_requirements(ui: &mut egui::Ui, goal: &mut Goal) {
     }
 }
 
-fn edit_requirements(
-    ui: &mut egui::Ui,
-    title: &str,
-    requirements: &mut Vec<Requirement>,
-    weighted: bool,
-    pool: Option<&Pool>,
-) {
-    ui.separator();
-    ui.label(title);
-    edit_requirement_rows(ui, requirements, weighted, pool);
-}
-
 fn edit_requirement_rows(
     ui: &mut egui::Ui,
     requirements: &mut Vec<Requirement>,
@@ -5306,25 +5368,34 @@ fn edit_requirement_rows(
         ui.push_id((weighted, index), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
-                ui.label(format!("{}.", index + 1));
+                let height = ui.spacing().interact_size.y;
+                ui.add_sized(
+                    [REQ_INDEX_WIDTH, height],
+                    egui::Label::new(format!("{}.", index + 1)),
+                );
                 read_only_textbox(
                     ui,
                     requirement_slot_label(requirement.slot),
-                    48.0,
+                    REQ_SLOT_WIDTH,
                     "Mod slot",
                 );
-                read_only_textbox(ui, &mod_text, 150.0, &identity);
-                ui.add_space(6.0);
+                read_only_textbox(ui, &mod_text, REQ_TEXT_WIDTH, &identity);
 
                 let mut mode = QualityMode::from_requirement(requirement);
-                egui::ComboBox::from_id_salt((weighted, index, "quality"))
-                    .selected_text(mode.label())
-                    .width(64.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut mode, QualityMode::Any, "Any");
-                        ui.selectable_value(&mut mode, QualityMode::Tier, "Tier");
-                        ui.selectable_value(&mut mode, QualityMode::Value, "Value");
-                    });
+                ui.allocate_ui_with_layout(
+                    egui::vec2(REQ_QUALITY_WIDTH, height),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        egui::ComboBox::from_id_salt((weighted, index, "quality"))
+                            .selected_text(mode.label())
+                            .width(REQ_QUALITY_WIDTH)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut mode, QualityMode::Any, "Any");
+                                ui.selectable_value(&mut mode, QualityMode::Tier, "Tier");
+                                ui.selectable_value(&mut mode, QualityMode::Value, "Value");
+                            });
+                    },
+                );
                 if mode != QualityMode::from_requirement(requirement) {
                     mode.apply(requirement);
                 }
@@ -5334,7 +5405,10 @@ fn edit_requirement_rows(
                     QualityMode::Tier => {
                         let mut tier = requirement.min_tier.unwrap_or(1);
                         if ui
-                            .add(egui::DragValue::new(&mut tier).range(1..=1_000))
+                            .add_sized(
+                                [REQ_VALUE_WIDTH, height],
+                                egui::DragValue::new(&mut tier).range(1..=1_000),
+                            )
                             .changed()
                         {
                             requirement.min_tier = Some(tier);
@@ -5343,20 +5417,23 @@ fn edit_requirement_rows(
                     QualityMode::Value => {
                         let mut value = requirement.min_value.unwrap_or(1.0);
                         if ui
-                            .add(egui::DragValue::new(&mut value).speed(1.0))
+                            .add_sized(
+                                [REQ_VALUE_WIDTH, height],
+                                egui::DragValue::new(&mut value).speed(1.0),
+                            )
                             .changed()
                         {
                             requirement.min_value = Some(value);
                         }
                         match entry.map(value_behavior).unwrap_or(ValueBehavior::Index) {
-                            ValueBehavior::First { index } => {
-                                requirement.value_index = index;
+                            ValueBehavior::First { index: first } => {
+                                requirement.value_index = first;
                                 requirement.value_average = false;
                             }
                             ValueBehavior::Average { first } => {
                                 requirement.value_index = first;
                                 requirement.value_average = true;
-                                ui.label("avg");
+                                ui.add_sized([REQ_AVG_WIDTH, height], egui::Label::new("avg"));
                             }
                             ValueBehavior::Index => {
                                 requirement.value_average = false;
@@ -5372,33 +5449,43 @@ fn edit_requirement_rows(
                                             .unwrap_or_else(|| {
                                                 format!("Value {}", requirement.value_index + 1)
                                             });
-                                        egui::ComboBox::from_id_salt((
-                                            weighted,
-                                            index,
-                                            "value_index",
-                                        ))
-                                        .selected_text(selected)
-                                        .width(150.0)
-                                        .show_ui(
-                                            ui,
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(REQ_VALUE_SELECTOR_WIDTH, height),
+                                            egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
-                                                for (value_index, label) in &options {
-                                                    ui.selectable_value(
-                                                        &mut requirement.value_index,
-                                                        *value_index,
-                                                        label,
-                                                    );
-                                                }
+                                                egui::ComboBox::from_id_salt((
+                                                    weighted,
+                                                    index,
+                                                    "value_index",
+                                                ))
+                                                .selected_text(selected)
+                                                .width(REQ_VALUE_SELECTOR_WIDTH)
+                                                .show_ui(ui, |ui| {
+                                                    for (value_index, label) in &options {
+                                                        ui.selectable_value(
+                                                            &mut requirement.value_index,
+                                                            *value_index,
+                                                            label,
+                                                        );
+                                                    }
+                                                });
                                             },
                                         );
                                     } else {
                                         requirement.value_index = 0;
                                     }
                                 } else {
-                                    ui.label("Idx");
-                                    ui.add(
-                                        egui::DragValue::new(&mut requirement.value_index)
-                                            .range(0..=8),
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(REQ_IDX_WIDTH, height),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.label("Idx");
+                                            ui.add_sized(
+                                                [REQ_VALUE_WIDTH, height],
+                                                egui::DragValue::new(&mut requirement.value_index)
+                                                    .range(0..=8),
+                                            );
+                                        },
                                     );
                                 }
                             }
@@ -5407,8 +5494,17 @@ fn edit_requirement_rows(
                 }
 
                 if weighted {
-                    ui.label("W");
-                    ui.add(egui::DragValue::new(&mut requirement.weight).range(1..=100));
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(REQ_WEIGHT_LABEL_WIDTH, height),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            ui.label("Weight");
+                        },
+                    );
+                    ui.add_sized(
+                        [REQ_WEIGHT_FIELD_WIDTH, height],
+                        egui::DragValue::new(&mut requirement.weight).range(1..=100),
+                    );
                 }
                 if ui.button("Remove").clicked() {
                     remove = Some(index);
