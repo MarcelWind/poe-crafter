@@ -5403,11 +5403,18 @@ fn edit_requirement_rows(
                 match mode {
                     QualityMode::Any => {}
                     QualityMode::Tier => {
+                        let max_tier = pool
+                            .and_then(|pool| pool.requirement_max_tier(requirement))
+                            .unwrap_or(1_000);
                         let mut tier = requirement.min_tier.unwrap_or(1);
                         if ui
                             .add_sized(
                                 [REQ_VALUE_WIDTH, height],
-                                egui::DragValue::new(&mut tier).range(1..=1_000),
+                                egui::DragValue::new(&mut tier)
+                                    .range(1..=max_tier)
+                                    // Only clamp user edits so loading a plan at a
+                                    // different item level never rewrites tiers.
+                                    .clamp_existing_to_range(false),
                             )
                             .changed()
                         {
@@ -5415,14 +5422,18 @@ fn edit_requirement_rows(
                         }
                     }
                     QualityMode::Value => {
+                        let bounds =
+                            pool.and_then(|pool| pool.requirement_value_bounds(requirement));
                         let mut value = requirement.min_value.unwrap_or(1.0);
-                        if ui
-                            .add_sized(
-                                [REQ_VALUE_WIDTH, height],
-                                egui::DragValue::new(&mut value).speed(1.0),
-                            )
-                            .changed()
-                        {
+                        let mut drag = egui::DragValue::new(&mut value).speed(1.0);
+                        if let Some((low, high)) = bounds {
+                            drag = drag
+                                .range(low..=high)
+                                // Only clamp user edits so loading a plan at a
+                                // different item level never rewrites values.
+                                .clamp_existing_to_range(false);
+                        }
+                        if ui.add_sized([REQ_VALUE_WIDTH, height], drag).changed() {
                             requirement.min_value = Some(value);
                         }
                         match entry.map(value_behavior).unwrap_or(ValueBehavior::Index) {

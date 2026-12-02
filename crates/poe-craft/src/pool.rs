@@ -397,6 +397,42 @@ impl Pool {
         }
     }
 
+    /// Highest tier number the requirement's mod group has on this base.
+    /// The pool always keeps the highest-numbered (lowest-level) tier of every
+    /// eligible group, so this is the top of the group's tier ladder.
+    pub fn requirement_max_tier(&self, requirement: &Requirement) -> Option<u32> {
+        if requirement.group.is_none() && requirement.affix.is_none() {
+            return None;
+        }
+        self.candidates(requirement.slot)
+            .into_iter()
+            .filter(|entry| matches_group_affix(requirement, entry))
+            .map(|entry| entry.tier)
+            .max()
+    }
+
+    /// Inclusive range of values this requirement's selected stat index can
+    /// roll across every available tier of its mod group.
+    pub fn requirement_value_bounds(&self, requirement: &Requirement) -> Option<(f64, f64)> {
+        if requirement.group.is_none() && requirement.affix.is_none() {
+            return None;
+        }
+        let mut bounds: Option<(f64, f64)> = None;
+        for entry in self.candidates(requirement.slot) {
+            if !matches_group_affix(requirement, entry) {
+                continue;
+            }
+            let Some(pair) = requirement_value_pair(entry, requirement) else {
+                continue;
+            };
+            bounds = Some(match bounds {
+                Some((low, high)) => (low.min(pair.0), high.max(pair.1)),
+                None => pair,
+            });
+        }
+        bounds
+    }
+
     /// Case-insensitive token/substring search over group, affix, and stat text.
     /// Empty queries return the first `limit` eligible mods.
     pub fn search(&self, query: &str, slot: Slot, limit: usize) -> Vec<&PoolMod> {
@@ -697,23 +733,43 @@ fn matches_group_affix(requirement: &Requirement, entry: &PoolMod) -> bool {
     true
 }
 
-fn value_max(entry: &PoolMod, value_index: usize) -> Option<f64> {
+/// Inclusive roll range for a flattened stat value. Flats have a single value.
+fn value_range(entry: &PoolMod, value_index: usize) -> Option<(f64, f64)> {
     let mut index = 0usize;
     for line in &entry.stat_lines {
         for (min, max) in &line.ranges {
             if index == value_index {
-                return Some((*max).max(*min));
+                return Some(((*min).min(*max), (*min).max(*max)));
             }
             index += 1;
         }
         for flat in &line.flat {
             if index == value_index {
-                return Some(*flat);
+                return Some((*flat, *flat));
             }
             index += 1;
         }
     }
     None
+}
+
+fn value_max(entry: &PoolMod, value_index: usize) -> Option<f64> {
+    value_range(entry, value_index).map(|(_, max)| max)
+}
+
+/// Roll range for the requirement's selected value, combining both rolls when
+/// the requirement checks an added-damage average.
+fn requirement_value_pair(entry: &PoolMod, requirement: &Requirement) -> Option<(f64, f64)> {
+    if requirement.value_average {
+        let (first_min, first_max) = value_range(entry, requirement.value_index)?;
+        let (second_min, second_max) = value_range(entry, requirement.value_index + 1)?;
+        Some((
+            (first_min + second_min) / 2.0,
+            (first_max + second_max) / 2.0,
+        ))
+    } else {
+        value_range(entry, requirement.value_index)
+    }
 }
 
 fn value_reachable(
@@ -1293,6 +1349,63 @@ mod tests {
         assert!(!value_reachable(&entry, 0, Some(5.6), true));
         assert!(value_reachable(&entry, 0, Some(5.0), false));
         assert!(!value_reachable(&entry, 0, Some(5.1), false));
+    }
+
+    #[test]
+    fn value_range_reports_pair_and_flat_bounds() {
+        let entry = PoolMod {
+            mod_id: "Test".to_string(),
+            slot: Slot::Prefix,
+            group: "AddedPhysicalDamage".to_string(),
+            affix: String::new(),
+            level: 1,
+            tier: 1,
+            weight: 1.0,
+            stat_lines: vec![StatLine {
+                template: "Adds # to # Physical Damage to Attacks".to_string(),
+                ranges: vec![(1.0, 5.0), (2.0, 6.0)],
+                flat: vec![0.4],
+                unscalable: false,
+            }],
+        };
+        assert_eq!(value_range(&entry, 0), Some((1.0, 5.0)));
+        assert_eq!(value_range(&entry, 1), Some((2.0, 6.0)));
+        assert_eq!(value_range(&entry, 2), Some((0.4, 0.4)));
+        assert_eq!(value_range(&entry, 3), None);
+
+        let requirement = Requirement {
+            value_average: true,
+            value_index: 0,
+            ..Requirement::default()
+        };
+        assert_eq!(
+            requirement_value_pair(&entry, &requirement),
+            Some((1.5, 5.5))
+        );
+    }
+
+    #[test]
+    fn requirement_bounds_follow_available_tiers() {
+        let pool = Pool::from_plan(&data(), &plan()).unwrap();
+        let requirement = Requirement {
+            slot: Slot::Prefix,
+            group: Some("Life".to_string()),
+            ..Requirement::default()
+        };
+        assert_eq!(pool.requirement_max_tier(&requirement), Some(2));
+        assert_eq!(
+            pool.requirement_value_bounds(&requirement),
+            Some((50.0, 90.0))
+        );
+
+        let mut spec = plan().base;
+        spec.item_level = 5;
+        let pool = Pool::from_spec(&data(), &spec).unwrap();
+        assert_eq!(pool.requirement_max_tier(&requirement), Some(2));
+        assert_eq!(
+            pool.requirement_value_bounds(&requirement),
+            Some((50.0, 60.0))
+        );
     }
 
     #[test]
