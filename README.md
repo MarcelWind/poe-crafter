@@ -24,11 +24,11 @@ cargo run -p poe-cli -- plan validate `
 
 If `target/poe-data.msgpack` is missing, the CLI and UI automatically:
 
-1. Read `data/pob-lock.json`.
-2. Download missing pinned files from the locked Path of Building commit into
-   `data/pob`.
+1. Read `data/pob-lock.json` and `data/repoe-lock.json`.
+2. Download missing pinned files from the locked Path of Building and RePoE
+   commits into `data/pob` and `data/repoe`.
 3. Verify each file’s size and SHA-256.
-4. Import the data and write the cache.
+4. Import the data, merge RePoE's exclusive mod groups, and write the cache.
 
 Existing valid files are reused, so an interrupted download resumes. An
 existing cache is never overwritten automatically; delete it to rebuild.
@@ -37,10 +37,13 @@ Offline/manual builds remain available:
 
 ```powershell
 python tools/lock-pob-data.py --cache data/pob
+python -m tools.lock_repoe_data
 cargo run -p poe-cli -- data build `
   --pob-dir data/pob `
+  --groups data/repoe/data/mods.json `
   --out target/poe-data.msgpack `
-  --lock data/pob-lock.json
+  --lock data/pob-lock.json `
+  --groups-lock data/repoe-lock.json
 ```
 
 The UI and CLI use `target/poe-data.msgpack`, `calibration.toml`, `delays.toml`,
@@ -157,7 +160,7 @@ deviation_ms = 10
 
 ## Workspace
 
-- `poe-data` - PoB Lua importer and MessagePack cache.
+- `poe-data` - PoB Lua / RePoE importer and MessagePack cache.
 - `poe-item` - item parser, text normalization, and affix resolver.
 - `poe-craft` - plans, goal evaluation, mod pools, and Monte Carlo simulation.
 - `poe-session` - platform-independent verified session state machine.

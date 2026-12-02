@@ -1,11 +1,12 @@
 //! Import Path of Building data files into the serialized data model.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::Deserialize;
 use thiserror::Error;
 
 use crate::lua::{self, LuaError, LuaTable, LuaValue};
@@ -16,7 +17,7 @@ use crate::model::{
 
 /// Bump this whenever the serialized data model changes. Old caches are
 /// rejected and rebuilt from the pinned local files.
-pub const CACHE_SCHEMA: u32 = 4;
+pub const CACHE_SCHEMA: u32 = 6;
 pub(crate) const CACHE_MAGIC: &[u8; 8] = b"POECACHE";
 
 const MOD_FILES: &[(&str, ModDomain)] = &[
@@ -53,8 +54,28 @@ pub enum ImportError {
     Encode(#[from] rmp_serde::encode::Error),
     #[error("cache decode error: {0}")]
     Decode(#[from] rmp_serde::decode::Error),
+    #[error("parsing exclusive mod groups {path}: {source}")]
+    GroupsParse {
+        path: String,
+        source: serde_json::Error,
+    },
     #[error("data cache is outdated; delete it to rebuild from the pinned data files")]
     CacheOutdated,
+}
+
+#[derive(Debug, Deserialize)]
+struct RepoeMod {
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default, rename = "type")]
+    mod_type: String,
+}
+
+/// Number of PoB mods that received RePoE exclusive groups.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupMatchStats {
+    pub matched: usize,
+    pub unmatched: usize,
 }
 
 pub fn parse_mod_file(source: &str, domain: ModDomain) -> Result<Vec<Mod>, ImportError> {
@@ -152,6 +173,7 @@ fn parse_mod(id: String, domain: ModDomain, entry: &LuaTable) -> Mod {
         stat_texts,
         level: entry.get_i64("level").unwrap_or(1),
         group: entry.get_str("group").unwrap_or_default().to_owned(),
+        exclusive_groups: Vec::new(),
         weight_keys,
         weight_values,
         weight_multiplier_keys,
@@ -437,6 +459,7 @@ pub fn from_pob_dir(root: &Path) -> Result<PobData, ImportError> {
                 .duration_since(UNIX_EPOCH)
                 .map(|duration| duration.as_secs().to_string())
                 .unwrap_or_default(),
+            ..DataVersion::default()
         },
         mods,
         bases,
@@ -444,6 +467,97 @@ pub fn from_pob_dir(root: &Path) -> Result<PobData, ImportError> {
         essences,
         cluster_jewels,
     })
+}
+
+/// Load PoB data and merge RePoE's exclusive mod groups from `groups_path`.
+pub fn from_pob_dir_with_groups(root: &Path, groups_path: &Path) -> Result<PobData, ImportError> {
+    let mut data = from_pob_dir(root)?;
+    let source = fs::read_to_string(groups_path)?;
+    apply_exclusive_groups(&mut data, &source, groups_path)?;
+    Ok(data)
+}
+
+fn normalize_id(id: &str) -> &str {
+    id.trim_end_matches('_')
+}
+
+#[derive(Default)]
+struct GroupIndex {
+    by_id: HashMap<String, Vec<String>>,
+    by_normalized_id: HashMap<String, Option<Vec<String>>>,
+    by_type: HashMap<String, Option<Vec<String>>>,
+}
+
+fn record_group(map: &mut HashMap<String, Option<Vec<String>>>, key: String, groups: &[String]) {
+    match map.get(&key) {
+        None => {
+            map.insert(key, Some(groups.to_vec()));
+        }
+        Some(Some(existing)) if existing.as_slice() != groups => {
+            map.insert(key, None);
+        }
+        _ => {}
+    }
+}
+
+/// Merge RePoE's `groups` arrays onto PoB mods. Pob's `group` field is the
+/// RePoE `type`, so id, normalized id, and type are tried in order.
+pub fn apply_exclusive_groups(
+    data: &mut PobData,
+    source: &str,
+    path: &Path,
+) -> Result<GroupMatchStats, ImportError> {
+    let repoe: HashMap<String, RepoeMod> =
+        serde_json::from_str(source).map_err(|source| ImportError::GroupsParse {
+            path: path.display().to_string(),
+            source,
+        })?;
+
+    let mut index = GroupIndex::default();
+    for (id, entry) in &repoe {
+        if entry.groups.is_empty() {
+            continue;
+        }
+        index.by_id.insert(id.clone(), entry.groups.clone());
+        record_group(
+            &mut index.by_normalized_id,
+            normalize_id(id).to_string(),
+            &entry.groups,
+        );
+        if !entry.mod_type.is_empty() {
+            record_group(&mut index.by_type, entry.mod_type.clone(), &entry.groups);
+        }
+    }
+
+    let mut stats = GroupMatchStats::default();
+    for entry in &mut data.mods {
+        let groups = index
+            .by_id
+            .get(&entry.id)
+            .cloned()
+            .or_else(|| {
+                index
+                    .by_normalized_id
+                    .get(normalize_id(&entry.id))
+                    .and_then(|groups| groups.clone())
+            })
+            .or_else(|| {
+                index
+                    .by_type
+                    .get(&entry.group)
+                    .and_then(|groups| groups.clone())
+            });
+        match groups {
+            Some(groups) if !groups.is_empty() => {
+                entry.exclusive_groups = groups;
+                stats.matched += 1;
+            }
+            _ => stats.unmatched += 1,
+        }
+    }
+    data.version.groups_matched = stats.matched;
+    data.version.groups_unmatched = stats.unmatched;
+    Ok(stats)
 }
 
 pub fn save_cache(data: &PobData, path: &Path) -> Result<(), ImportError> {
@@ -592,6 +706,76 @@ mod tests {
             small.skills[0].enchant,
             vec!["Added Small Passive Skills grant: 4% increased maximum Life".to_string()]
         );
+    }
+
+    #[test]
+    fn applies_exclusive_groups_by_id_and_type() {
+        let source = r#"
+            return {
+                ["SpellDamageOnWeapon1"] = { type = "Prefix", affix = "Apprentice's",
+                    "10% increased Spell Damage", level = 2, group = "WeaponSpellDamage",
+                    weightKey = { "wand", "default" }, weightVal = { 1500, 0 }, },
+                ["FireDamagePrefixOnWeapon1"] = { type = "Prefix", affix = "Searing",
+                    "10% increased Fire Damage", level = 2, group = "FireDamageWeaponPrefix",
+                    weightKey = { "wand", "default" }, weightVal = { 500, 0 }, },
+                ["RenamedSpellDamage"] = { type = "Prefix", affix = "Renamed",
+                    "20% increased Spell Damage", level = 11, group = "WeaponSpellDamage",
+                    weightKey = { "wand", "default" }, weightVal = { 1500, 0 }, },
+                ["GlobalChaosGemLevel1"] = { type = "Prefix", affix = "Provocateur's",
+                    "+1 to Level of all Chaos Skill Gems", level = 75, group = "GlobalChaosGemLevel",
+                    weightKey = { "amulet", "default" }, weightVal = { 200, 0 }, },
+                ["GlobalFireGemLevel1_"] = { type = "Prefix", affix = "Vulcanist's",
+                    "+1 to Level of all Fire Skill Gems", level = 75, group = "GlobalFireGemLevel",
+                    weightKey = { "amulet", "default" }, weightVal = { 200, 0 }, },
+                ["GlobalSkillGemLevel1"] = { type = "Prefix", affix = "Exalter's",
+                    "+1 to Level of all Skill Gems", level = 75, group = "GlobalSkillGemLevel",
+                    weightKey = { "amulet", "default" }, weightVal = { 50, 0 }, },
+            }
+        "#;
+        let mods = parse_mod_file(source, ModDomain::Explicit).unwrap();
+        let mut data = PobData {
+            mods,
+            ..PobData::default()
+        };
+        let repoe = r#"{
+            "SpellDamageOnWeapon1": {"groups": ["WeaponCasterDamagePrefix"], "type": "WeaponSpellDamage"},
+            "FireDamagePrefixOnWeapon1": {"groups": ["WeaponCasterDamagePrefix"], "type": "FireDamageWeaponPrefix"},
+            "GlobalChaosGemLevel1": {"groups": ["GlobalDamageTypeGemLevel"], "type": "GlobalChaosGemLevel"},
+            "GlobalFireGemLevel1_": {"groups": ["GlobalDamageTypeGemLevel"], "type": "GlobalFireGemLevel"},
+            "GlobalSkillGemLevel1": {"groups": ["GlobalSkillGemLevel"], "type": "GlobalSkillGemLevel"}
+        }"#;
+
+        let stats = apply_exclusive_groups(&mut data, repoe, Path::new("mods.json")).unwrap();
+        assert_eq!(stats.matched, 6);
+        assert_eq!(stats.unmatched, 0);
+
+        let groups = |id: &str| {
+            data.mod_by_id(id)
+                .map(|entry| entry.exclusive_groups.clone())
+                .unwrap()
+        };
+        assert_eq!(
+            groups("SpellDamageOnWeapon1"),
+            vec!["WeaponCasterDamagePrefix"]
+        );
+        assert_eq!(
+            groups("FireDamagePrefixOnWeapon1"),
+            vec!["WeaponCasterDamagePrefix"]
+        );
+        // Falls back to the RePoE `type` when the id is absent.
+        assert_eq!(
+            groups("RenamedSpellDamage"),
+            vec!["WeaponCasterDamagePrefix"]
+        );
+        assert_eq!(
+            groups("GlobalChaosGemLevel1"),
+            vec!["GlobalDamageTypeGemLevel"]
+        );
+        assert_eq!(
+            groups("GlobalFireGemLevel1_"),
+            vec!["GlobalDamageTypeGemLevel"]
+        );
+        assert_eq!(groups("GlobalSkillGemLevel1"), vec!["GlobalSkillGemLevel"]);
     }
 
     #[test]

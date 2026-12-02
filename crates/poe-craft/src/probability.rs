@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use serde::Serialize;
 
 use crate::build::{BuildPlan, StepAction};
+use crate::conflict::mods_conflict;
 use crate::plan::{Requirement, StartRarity};
 use crate::pool::{Pool, PoolMod};
 
@@ -175,6 +176,7 @@ fn start_supports(start: StartRarity, action: StepAction) -> bool {
 struct TargetStats {
     hit_weight: f64,
     group: String,
+    groups: Vec<String>,
     group_total: f64,
 }
 
@@ -182,21 +184,27 @@ fn target_stats(pool: &Pool, requirement: &Requirement) -> Option<TargetStats> {
     let candidates = pool.candidates(requirement.slot);
     let mut hit_weight = 0.0;
     let mut groups = BTreeSet::new();
+    let mut exclusive = BTreeSet::new();
     for entry in candidates {
         if !matches_group_affix(requirement, entry) {
             continue;
         }
         groups.insert(entry.group.clone());
+        for group in &entry.exclusive_groups {
+            exclusive.insert(group.clone());
+        }
         hit_weight += entry.weight * tier_success_fraction(entry, requirement);
     }
     if hit_weight <= 0.0 || groups.len() != 1 {
         return None;
     }
     let group = groups.into_iter().next()?;
+    let exclusive = exclusive.into_iter().collect::<Vec<_>>();
     let group_total = group_weight(pool, &group);
     Some(TargetStats {
         hit_weight,
         group,
+        groups: exclusive,
         group_total,
     })
 }
@@ -318,18 +326,28 @@ fn group_hit_probability(pool: &Pool, target: &TargetStats, draws: usize) -> f64
         return (target.group_total / total).clamp(0.0, 1.0);
     }
     if draws == 2 {
-        // Exact for one target group and one filler group, ignoring side caps.
+        // Exact for two draws, ignoring side caps: a first mod that shares a
+        // family or exclusive group with the target blocks the second draw.
         let mut no_target = 0.0;
         for entry in pool.prefixes.iter().chain(pool.suffixes.iter()) {
-            if entry.group == target.group {
+            let first = entry.weight / total;
+            if mods_conflict(
+                &entry.group,
+                &entry.exclusive_groups,
+                &target.group,
+                &target.groups,
+            ) {
+                if entry.group != target.group {
+                    no_target += first;
+                }
                 continue;
             }
-            let conflict = group_weight(pool, &entry.group);
+            let conflict = conflict_weight(pool, entry);
             let remaining = total - conflict;
             if remaining <= 0.0 {
                 continue;
             }
-            no_target += entry.weight / total * (1.0 - target.group_total / remaining);
+            no_target += first * (1.0 - target.group_total / remaining);
         }
         return (1.0 - no_target).clamp(0.0, 1.0);
     }
@@ -367,6 +385,22 @@ fn group_weight(pool: &Pool, group: &str) -> f64 {
         .sum()
 }
 
+fn conflict_weight(pool: &Pool, entry: &PoolMod) -> f64 {
+    pool.prefixes
+        .iter()
+        .chain(pool.suffixes.iter())
+        .filter(|other| {
+            mods_conflict(
+                &entry.group,
+                &entry.exclusive_groups,
+                &other.group,
+                &other.exclusive_groups,
+            )
+        })
+        .map(|other| other.weight)
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +428,7 @@ mod tests {
             mod_id: "Test".to_string(),
             slot: crate::plan::Slot::Prefix,
             group: "AddedPhysicalDamage".to_string(),
+            exclusive_groups: vec![],
             affix: String::new(),
             level: 1,
             tier: 1,

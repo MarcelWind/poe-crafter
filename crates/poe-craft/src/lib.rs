@@ -1,4 +1,5 @@
 pub mod build;
+pub mod conflict;
 pub mod eval;
 pub mod plan;
 pub mod pool;
@@ -10,6 +11,7 @@ pub use build::{
     base_influences, bases_for_class, is_supported_base, supported_classes, BuildError,
     BuildOptions, BuildPlan, BuildSummary, OnFail, PlanFile, PlanStep, StepAction, BUILD_SCHEMA,
 };
+pub use conflict::{conflict_key, mods_conflict, UsedMods};
 pub use eval::{evaluate, requirement_matches, GoalEvaluation};
 pub use plan::{
     AugmentMode, BaseSpec, Costs, Goal, Influence, Method, Plan, PlanError, Requirement, Slot,
@@ -17,7 +19,8 @@ pub use plan::{
 };
 pub use poe_timing::Rng;
 pub use pool::{
-    class_matches, percentile, roll_value, Pool, PoolError, PoolMod, RolledMod, StatLine,
+    class_matches, percentile, roll_value, ConflictProfile, Pool, PoolError, PoolMod, RolledMod,
+    StatLine,
 };
 pub use probability::{
     analytic_estimates, attempts_for_confidence, expected_attempts, EstimateSource, StepEstimate,

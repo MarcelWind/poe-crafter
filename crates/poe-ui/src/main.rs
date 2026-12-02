@@ -12,10 +12,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui;
 use poe_craft::{
-    analytic_estimates, attempts_for_confidence, expected_attempts, is_supported_base,
-    simulate_build_streaming, AugmentMode, BaseSpec, BuildOptions, BuildPlan, BuildSimLimit,
-    BuildSimProgress, Costs, EstimateSource, Goal, OnFail, PlanFile, PlanStep, Pool, PoolMod,
-    Requirement, SimError, Slot, StartRarity, StepAction, StepEstimate,
+    analytic_estimates, attempts_for_confidence, conflict_key, expected_attempts,
+    is_supported_base, simulate_build_streaming, AugmentMode, BaseSpec, BuildOptions, BuildPlan,
+    BuildSimLimit, BuildSimProgress, Costs, EstimateSource, Goal, OnFail, PlanFile, PlanStep, Pool,
+    PoolMod, Requirement, SimError, Slot, StartRarity, StepAction, StepEstimate,
 };
 use poe_data::{load_cache, BaseItem, PobData};
 use poe_input::{
@@ -45,6 +45,8 @@ use run_stats::{PlanKey, ResetOutcome, RunStats};
 
 const DATA_LOCK: &str = "data/pob-lock.json";
 const DATA_DIR: &str = "data/pob";
+const GROUPS_LOCK: &str = "data/repoe-lock.json";
+const GROUPS_DIR: &str = "data/repoe";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SIMULATION_PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -929,9 +931,11 @@ impl PoEApp {
             let mut progress = |progress: poe_data::DataProgress| {
                 let _ = progress_sender.send(WorkerMessage::DataProgress(progress));
             };
-            let result = poe_data::ensure_cache(
+            let result = poe_data::ensure_cache_with_groups(
                 Path::new(DATA_LOCK),
                 Path::new(DATA_DIR),
+                Path::new(GROUPS_LOCK),
+                Path::new(GROUPS_DIR),
                 &cache,
                 Some(&mut progress),
             )
@@ -4586,6 +4590,7 @@ impl BuilderState {
             .get(self.active_step)
             .map(|step| step.goal.clone());
         let mod_slot = self.mod_slot;
+        let conflict_profiles = goal_conflict_profiles(active_goal.as_ref(), self.pool.as_ref());
         let mut chosen = None;
         if let Some(pool) = &self.pool {
             let results = pool.search(&self.mod_query, self.mod_slot, usize::MAX);
@@ -4658,29 +4663,46 @@ impl BuilderState {
                                 .as_ref()
                                 .and_then(|goal| find_selected_mod(goal, selection))
                         });
-                        let header_text = if selected.is_some() {
-                            format!("\u{2713} {}", group.text)
-                        } else {
-                            group.text.clone()
-                        };
-                        egui::CollapsingHeader::new(header_text.as_str())
+                        let group_conflict = group
+                            .tiers
+                            .first()
+                            .and_then(|entry| picker_conflict(entry, &conflict_profiles));
+                        let mut header_text = group.text.clone();
+                        if selected.is_some() {
+                            header_text = format!("\u{2713} {header_text}");
+                        }
+                        if group_conflict.is_some() {
+                            header_text = format!("\u{26a0} {header_text}");
+                        }
+                        let response = egui::CollapsingHeader::new(header_text.as_str())
                             .id_salt(("builder_mod_group", group.key.as_str()))
                             .show(ui, |ui| {
                                 for entry in &group.tiers {
                                     let accepted = tier_is_accepted(selected.as_ref(), entry.tier);
-                                    if ui
-                                        .selectable_label(accepted, pool_mod_tier_label(entry))
-                                        .clicked()
-                                    {
-                                        chosen = Some(ModChoice::Tier(ModSelection {
-                                            slot: entry.slot,
-                                            group: entry.group.clone(),
-                                            affix: entry.affix.clone(),
-                                            tier: entry.tier,
-                                        }));
-                                    }
+                                    ui.horizontal(|ui| {
+                                        let row = ui
+                                            .selectable_label(accepted, pool_mod_tier_label(entry));
+                                        if let Some(conflict) = &group_conflict {
+                                            ui.label(
+                                                egui::RichText::new("\u{26a0}")
+                                                    .color(ui.visuals().warn_fg_color),
+                                            )
+                                            .on_hover_text(conflict);
+                                        }
+                                        if row.clicked() {
+                                            chosen = Some(ModChoice::Tier(ModSelection {
+                                                slot: entry.slot,
+                                                group: entry.group.clone(),
+                                                affix: entry.affix.clone(),
+                                                tier: entry.tier,
+                                            }));
+                                        }
+                                    });
                                 }
                             });
+                        if let Some(conflict) = &group_conflict {
+                            response.header_response.on_hover_text(conflict);
+                        }
                     }
                 });
         } else {
@@ -4976,14 +4998,14 @@ impl QualityMode {
     }
 }
 
-fn read_only_textbox(ui: &mut egui::Ui, text: &str, width: f32, hover: &str) {
+fn read_only_textbox(ui: &mut egui::Ui, text: &str, width: f32, hover: &str) -> egui::Response {
     let mut text = text.to_owned();
     let height = ui.spacing().interact_size.y.max(20.0);
     ui.add_sized(
         [width, height],
         egui::TextEdit::singleline(&mut text).interactive(false),
     )
-    .on_hover_text(hover);
+    .on_hover_text(hover)
 }
 
 fn requirement_identity(requirement: &Requirement) -> String {
@@ -5055,6 +5077,107 @@ fn find_selected_mod(goal: &Goal, selection: &ModSelection) -> Option<SelectedMo
         .map(|requirement| SelectedMod {
             tier: requirement.min_tier,
         })
+}
+
+#[derive(Debug, Default)]
+struct GoalConflicts {
+    required: Vec<Option<String>>,
+    weighted: Vec<Option<String>>,
+}
+
+#[derive(Debug, Clone)]
+struct RequirementProfile {
+    weighted: bool,
+    index: usize,
+    label: String,
+    group: String,
+    exclusive_groups: Vec<String>,
+}
+
+fn goal_conflict_profiles(goal: Option<&Goal>, pool: Option<&Pool>) -> Vec<RequirementProfile> {
+    let (Some(goal), Some(pool)) = (goal, pool) else {
+        return Vec::new();
+    };
+    let mut profiles = Vec::new();
+    for (weighted, requirements) in [(false, &goal.required), (true, &goal.weighted)] {
+        for (index, requirement) in requirements.iter().enumerate() {
+            let label = matching_pool_mod(requirement, Some(pool))
+                .map(pool_mod_text)
+                .unwrap_or_else(|| requirement_identity(requirement));
+            for profile in pool.requirement_conflict_profiles(requirement) {
+                profiles.push(RequirementProfile {
+                    weighted,
+                    index,
+                    label: label.clone(),
+                    group: profile.group,
+                    exclusive_groups: profile.exclusive_groups,
+                });
+            }
+        }
+    }
+    profiles
+}
+
+fn goal_conflict_markers(goal: &Goal, pool: Option<&Pool>) -> GoalConflicts {
+    let profiles = goal_conflict_profiles(Some(goal), pool);
+    let mut conflicts = GoalConflicts {
+        required: vec![None; goal.required.len()],
+        weighted: vec![None; goal.weighted.len()],
+    };
+    for (left_index, left) in profiles.iter().enumerate() {
+        for right in profiles.iter().skip(left_index + 1) {
+            let Some(group) = conflict_key(
+                &left.group,
+                &left.exclusive_groups,
+                &right.group,
+                &right.exclusive_groups,
+            ) else {
+                continue;
+            };
+            let left_message = format!("Conflicts with \"{}\" (mod group {group})", right.label);
+            let right_message = format!("Conflicts with \"{}\" (mod group {group})", left.label);
+            set_conflict_marker(&mut conflicts, left, left_message);
+            set_conflict_marker(&mut conflicts, right, right_message);
+        }
+    }
+    conflicts
+}
+
+fn set_conflict_marker(
+    conflicts: &mut GoalConflicts,
+    profile: &RequirementProfile,
+    message: String,
+) {
+    let markers = if profile.weighted {
+        &mut conflicts.weighted
+    } else {
+        &mut conflicts.required
+    };
+    if let Some(marker) = markers.get_mut(profile.index) {
+        if marker.is_none() {
+            *marker = Some(message);
+        }
+    }
+}
+
+fn picker_conflict(entry: &PoolMod, profiles: &[RequirementProfile]) -> Option<String> {
+    for profile in profiles {
+        if profile.group == entry.group {
+            continue;
+        }
+        if let Some(group) = conflict_key(
+            &entry.group,
+            &entry.exclusive_groups,
+            &profile.group,
+            &profile.exclusive_groups,
+        ) {
+            return Some(format!(
+                "Conflicts with \"{}\" (mod group {group})",
+                profile.label
+            ));
+        }
+    }
+    None
 }
 
 fn tier_is_accepted(selected: Option<&SelectedMod>, tier: u32) -> bool {
@@ -5253,13 +5376,14 @@ const REQ_WEIGHT_LABEL_WIDTH: f32 = 80.0;
 const REQ_WEIGHT_FIELD_WIDTH: f32 = 50.0;
 
 fn edit_goal(ui: &mut egui::Ui, goal: &mut Goal, pool: Option<&Pool>) {
+    let conflicts = goal_conflict_markers(goal, pool);
     let has_required =
         !goal.required.is_empty() || CountKind::ALL.iter().any(|kind| kind.get(goal).is_some());
     if has_required {
         ui.separator();
         ui.label("Required");
         edit_count_requirements(ui, goal);
-        edit_requirement_rows(ui, &mut goal.required, false, pool);
+        edit_requirement_rows(ui, &mut goal.required, false, pool, &conflicts.required);
     }
     if !goal.weighted.is_empty() {
         ui.separator();
@@ -5296,7 +5420,7 @@ fn edit_goal(ui: &mut egui::Ui, goal: &mut Goal, pool: Option<&Pool>) {
                 egui::DragValue::new(&mut goal.min_score).range(0..=1000),
             );
         });
-        edit_requirement_rows(ui, &mut goal.weighted, true, pool);
+        edit_requirement_rows(ui, &mut goal.weighted, true, pool, &conflicts.weighted);
     }
 }
 
@@ -5357,6 +5481,7 @@ fn edit_requirement_rows(
     requirements: &mut Vec<Requirement>,
     weighted: bool,
     pool: Option<&Pool>,
+    conflicts: &[Option<String>],
 ) {
     let mut remove = None;
     for (index, requirement) in requirements.iter_mut().enumerate() {
@@ -5365,6 +5490,7 @@ fn edit_requirement_rows(
             .map(pool_mod_text)
             .unwrap_or_else(|| requirement_identity(requirement));
         let identity = requirement_identity(requirement);
+        let conflict = conflicts.get(index).and_then(|marker| marker.as_deref());
         ui.push_id((weighted, index), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
@@ -5379,7 +5505,10 @@ fn edit_requirement_rows(
                     REQ_SLOT_WIDTH,
                     "Mod slot",
                 );
-                read_only_textbox(ui, &mod_text, REQ_TEXT_WIDTH, &identity);
+                let text_response = read_only_textbox(ui, &mod_text, REQ_TEXT_WIDTH, &identity);
+                if let Some(conflict) = conflict {
+                    text_response.on_hover_text(conflict);
+                }
 
                 let mut mode = QualityMode::from_requirement(requirement);
                 ui.allocate_ui_with_layout(
@@ -5517,6 +5646,10 @@ fn edit_requirement_rows(
                         egui::DragValue::new(&mut requirement.weight).range(1..=100),
                     );
                 }
+                if let Some(conflict) = conflict {
+                    ui.label(egui::RichText::new("\u{26a0}").color(ui.visuals().warn_fg_color))
+                        .on_hover_text(conflict);
+                }
                 if ui.button("Remove").clicked() {
                     remove = Some(index);
                 }
@@ -5541,8 +5674,15 @@ fn load_ui_data(cache: &Path) -> Result<PobData, String> {
             }
         }
     }
-    poe_data::ensure_cache(Path::new(DATA_LOCK), Path::new(DATA_DIR), cache, None)
-        .map_err(|error| error.to_string())?;
+    poe_data::ensure_cache_with_groups(
+        Path::new(DATA_LOCK),
+        Path::new(DATA_DIR),
+        Path::new(GROUPS_LOCK),
+        Path::new(GROUPS_DIR),
+        cache,
+        None,
+    )
+    .map_err(|error| error.to_string())?;
     load_cache(cache).map_err(|error| error.to_string())
 }
 
@@ -6371,6 +6511,7 @@ mod tests {
             mod_id: format!("Test{tier}"),
             slot: Slot::Suffix,
             group: "CriticalStrikeMultiplier".to_string(),
+            exclusive_groups: vec![],
             affix: affix.to_string(),
             level: 1,
             tier,
@@ -6382,6 +6523,35 @@ mod tests {
                 unscalable: false,
             }],
         }
+    }
+
+    #[test]
+    fn picker_conflict_names_shared_group() {
+        let mut entry = pool_mod(
+            "#% increased Spell Damage",
+            "Apprentice's",
+            1,
+            &[(10.0, 19.0)],
+        );
+        entry.exclusive_groups = vec!["WeaponCasterDamagePrefix".to_string()];
+        let other = RequirementProfile {
+            weighted: false,
+            index: 0,
+            label: "#% increased Fire Damage".to_string(),
+            group: "FireDamageWeaponPrefix".to_string(),
+            exclusive_groups: vec!["WeaponCasterDamagePrefix".to_string()],
+        };
+        let message = picker_conflict(&entry, &[other]).unwrap();
+        assert!(message.contains("WeaponCasterDamagePrefix"));
+
+        let same_family = RequirementProfile {
+            weighted: false,
+            index: 0,
+            label: "same".to_string(),
+            group: entry.group.clone(),
+            exclusive_groups: entry.exclusive_groups.clone(),
+        };
+        assert!(picker_conflict(&entry, &[same_family]).is_none());
     }
 
     #[test]
@@ -6615,6 +6785,7 @@ mod tests {
             mod_id: "Test".to_string(),
             slot: Slot::Prefix,
             group: "TestGroup".to_string(),
+            exclusive_groups: vec![],
             affix: "of Testing".to_string(),
             level: 1,
             tier: 1,

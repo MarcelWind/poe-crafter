@@ -11,6 +11,18 @@ pub struct DataVersion {
     pub commit_date: String,
     pub files: usize,
     pub built_at: String,
+    #[serde(default)]
+    pub groups_source: String,
+    #[serde(default)]
+    pub groups_commit: String,
+    #[serde(default)]
+    pub groups_commit_date: String,
+    #[serde(default)]
+    pub groups_version: String,
+    #[serde(default)]
+    pub groups_matched: usize,
+    #[serde(default)]
+    pub groups_unmatched: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -100,6 +112,10 @@ pub struct Mod {
     pub stat_texts: Vec<String>,
     pub level: i64,
     pub group: String,
+    /// RePoE `groups` for this mod: crafting-exclusion groups. The PoB `group`
+    /// above is the finer mod type/family and is not used for exclusion.
+    #[serde(default)]
+    pub exclusive_groups: Vec<String>,
     pub weight_keys: Vec<String>,
     pub weight_values: Vec<i32>,
     #[serde(default)]

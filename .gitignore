@@ -3,6 +3,8 @@
 
 # Generated data cache; rebuild with tools/lock-pob-data.py
 /data/pob/
+# RePoE exclusive mod groups; rebuild with python -m tools.lock_repoe_data
+/data/repoe/
 *.msgpack
 
 # Local calibration, hotkeys, delay profile, and craft session logs

@@ -9,6 +9,7 @@ use thiserror::Error;
 use poe_data::PobData;
 
 use crate::build::{BuildError, BuildPlan, OnFail, StepAction};
+use crate::conflict::UsedMods;
 use crate::eval::evaluate;
 use crate::eval::GoalEvaluation;
 use crate::plan::{AugmentMode, Costs, Goal, Method, Plan, StartRarity};
@@ -209,25 +210,19 @@ impl<'a> PoolRoller<'a> {
 
     pub fn roll_magic_count(&self, rng: &mut Rng, count: usize) -> Option<ItemState> {
         let mut state = ItemState::new(CraftRarity::Magic, Some(self.pool.item_level));
-        let mut used = [""; 6];
-        let mut used_count = 0usize;
+        let mut used = UsedMods::new();
         let mut produced = 0usize;
         for _ in 0..count {
-            let Some(slot) = self.pool.choose_slot(
-                rng,
-                &used[..used_count],
-                state.open_prefixes(),
-                state.open_suffixes(),
-            ) else {
+            let Some(slot) =
+                self.pool
+                    .choose_slot(rng, &used, state.open_prefixes(), state.open_suffixes())
+            else {
                 break;
             };
-            let Some(pool_mod) = self.pool.pick(slot, rng, &used[..used_count]) else {
+            let Some(pool_mod) = self.pool.pick(slot, rng, &used) else {
                 break;
             };
-            if used_count < used.len() {
-                used[used_count] = pool_mod.group.as_str();
-                used_count += 1;
-            }
+            used.insert(&pool_mod.group, &pool_mod.exclusive_groups);
             state.mods.push(pool_mod.roll_state(rng));
             produced += 1;
         }
@@ -240,49 +235,40 @@ impl<'a> PoolRoller<'a> {
 
     pub fn roll_rare_count(&self, rng: &mut Rng, count: usize) -> ItemState {
         let mut state = ItemState::new(CraftRarity::Rare, Some(self.pool.item_level));
-        let mut used = [""; 6];
-        let mut used_count = 0usize;
+        let mut used = UsedMods::new();
         for _ in 0..count {
-            let Some(slot) = self.pool.choose_slot(
-                rng,
-                &used[..used_count],
-                state.open_prefixes(),
-                state.open_suffixes(),
-            ) else {
+            let Some(slot) =
+                self.pool
+                    .choose_slot(rng, &used, state.open_prefixes(), state.open_suffixes())
+            else {
                 break;
             };
-            let Some(pool_mod) = self.pool.pick(slot, rng, &used[..used_count]) else {
+            let Some(pool_mod) = self.pool.pick(slot, rng, &used) else {
                 break;
             };
-            if used_count < used.len() {
-                used[used_count] = pool_mod.group.as_str();
-                used_count += 1;
-            }
+            used.insert(&pool_mod.group, &pool_mod.exclusive_groups);
             state.mods.push(pool_mod.roll_state(rng));
         }
         state
     }
 
     pub fn add_mod(&self, rng: &mut Rng, state: &mut ItemState) -> Option<StateMod> {
-        let (used, used_count) = used_groups(state);
-        let slot = self.pool.choose_slot(
-            rng,
-            &used[..used_count],
-            state.open_prefixes(),
-            state.open_suffixes(),
-        )?;
-        let pool_mod = self.pool.pick(slot, rng, &used[..used_count])?;
+        let used = used_mods(state);
+        let slot =
+            self.pool
+                .choose_slot(rng, &used, state.open_prefixes(), state.open_suffixes())?;
+        let pool_mod = self.pool.pick(slot, rng, &used)?;
         Some(pool_mod.roll_state(rng))
     }
 
     pub fn regal(&self, rng: &mut Rng, state: &mut ItemState) -> Option<StateMod> {
-        let (used, used_count) = used_groups(state);
+        let used = used_mods(state);
         let open_prefixes = 3u8.saturating_sub(state.prefix_count());
         let open_suffixes = 3u8.saturating_sub(state.suffix_count());
         let slot = self
             .pool
-            .choose_slot(rng, &used[..used_count], open_prefixes, open_suffixes)?;
-        let pool_mod = self.pool.pick(slot, rng, &used[..used_count])?;
+            .choose_slot(rng, &used, open_prefixes, open_suffixes)?;
+        let pool_mod = self.pool.pick(slot, rng, &used)?;
         state.rarity = CraftRarity::Rare;
         Some(pool_mod.roll_state(rng))
     }
@@ -1014,20 +1000,12 @@ fn legacy_rare_count(plan: &Plan, rng: &mut Rng) -> usize {
     }
 }
 
-fn used_groups(state: &ItemState) -> ([&str; 6], usize) {
-    let mut used = [""; 6];
-    let mut count = 0usize;
+fn used_mods(state: &ItemState) -> UsedMods<'_> {
+    let mut used = UsedMods::new();
     for entry in &state.mods {
-        if entry.group.is_empty() {
-            continue;
-        }
-        if count == used.len() {
-            break;
-        }
-        used[count] = entry.group.as_str();
-        count += 1;
+        used.insert(&entry.group, &entry.exclusive_groups);
     }
-    (used, count)
+    used
 }
 
 pub fn simulate(
@@ -1541,6 +1519,7 @@ mod tests {
                 stat_texts: vec!["+(80-90) to maximum Life".to_string()],
                 level: 10,
                 group: "Life".to_string(),
+                exclusive_groups: vec![],
                 weight_keys: vec!["ring".to_string(), "default".to_string()],
                 weight_values: vec![1000, 0],
                 weight_multiplier_keys: vec![],
@@ -1557,6 +1536,7 @@ mod tests {
                 stat_texts: vec!["+(40-45)% to Cold Resistance".to_string()],
                 level: 10,
                 group: "ColdRes".to_string(),
+                exclusive_groups: vec![],
                 weight_keys: vec!["ring".to_string(), "default".to_string()],
                 weight_values: vec![1000, 0],
                 weight_multiplier_keys: vec![],
@@ -1657,6 +1637,7 @@ mod tests {
         with_life.mods.push(StateMod {
             slot: crate::plan::Slot::Prefix,
             group: "Life".to_string(),
+            exclusive_groups: vec![],
             affix: "Hale".to_string(),
             tier: Some(1),
             values: vec![85.0],
@@ -1756,6 +1737,7 @@ mod tests {
         magic.mods.push(StateMod {
             slot: crate::plan::Slot::Prefix,
             group: "Life".to_string(),
+            exclusive_groups: vec![],
             affix: "Hale".to_string(),
             tier: Some(1),
             values: vec![85.0],
@@ -1909,6 +1891,58 @@ mod tests {
         assert_eq!(report.limit, BuildSimLimit::Items(10));
         assert_eq!(report.successes, 10);
         assert!(!report.truncated);
+    }
+
+    #[test]
+    fn rare_rolls_never_combine_exclusive_groups() {
+        let mut data = data();
+        for (id, group, affix, text) in [
+            (
+                "Spell",
+                "WeaponSpellDamage",
+                "Apprentice's",
+                "10% increased Spell Damage",
+            ),
+            (
+                "Fire",
+                "FireDamageWeaponPrefix",
+                "Searing",
+                "10% increased Fire Damage",
+            ),
+        ] {
+            data.mods.push(Mod {
+                id: id.to_string(),
+                domain: ModDomain::Explicit,
+                mod_type: ModType::Prefix,
+                affix: affix.to_string(),
+                stat_texts: vec![text.to_string()],
+                level: 1,
+                group: group.to_string(),
+                exclusive_groups: vec!["WeaponCasterDamagePrefix".to_string()],
+                weight_keys: vec!["ring".to_string(), "default".to_string()],
+                weight_values: vec![1000, 0],
+                weight_multiplier_keys: vec![],
+                weight_multiplier_values: vec![],
+                tags: vec![],
+                trade_hashes: vec![],
+                item_types: vec![],
+            });
+        }
+        let pool = Pool::from_spec(&data, &plan(Method::Chaos).base).unwrap();
+        let roller = PoolRoller::new(&pool);
+        let mut rng = Rng::new(123);
+        for _ in 0..200 {
+            let state = roller.roll_rare_count(&mut rng, 6);
+            let spell = state
+                .mods
+                .iter()
+                .any(|entry| entry.group == "WeaponSpellDamage");
+            let fire = state
+                .mods
+                .iter()
+                .any(|entry| entry.group == "FireDamageWeaponPrefix");
+            assert!(!(spell && fire));
+        }
     }
 
     #[test]

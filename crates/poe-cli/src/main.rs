@@ -8,7 +8,7 @@ use poe_craft::{
     analytic_estimates, evaluate, next_action, simulate_build, simulate_with_options, BaseSpec,
     BuildPlan, ItemState, Plan, PlanFile, Pool, Requirement, Simulator, StepRunner,
 };
-use poe_data::{load_cache, save_cache, DataVersion, ModDomain, ModType};
+use poe_data::{load_cache, save_cache, ModDomain, ModType};
 use poe_input::{AppConfig, Calibration, Color, Win32Game, Win32GameIo, TARGET_PANEL};
 use poe_item::{parse_item, ResolvedItem, Resolver};
 use poe_session::{plan_currencies, CraftSession, Currency, SessionConfig, SessionLogger};
@@ -201,6 +201,12 @@ enum DataCommand {
         /// Optional data/pob-lock.json to copy commit metadata from.
         #[arg(long)]
         lock: Option<PathBuf>,
+        /// RePoE mods.json providing exclusive mod groups (optional).
+        #[arg(long, default_value = "data/repoe/data/mods.json")]
+        groups: PathBuf,
+        /// Optional data/repoe-lock.json to copy group-source metadata from.
+        #[arg(long, default_value = "data/repoe-lock.json")]
+        groups_lock: PathBuf,
     },
     /// Print information about a data cache.
     Info {
@@ -213,9 +219,19 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Data { command } => match command {
-            DataCommand::Build { pob_dir, out, lock } => {
-                build_data(pob_dir.as_path(), out.as_path(), lock.as_deref())
-            }
+            DataCommand::Build {
+                pob_dir,
+                out,
+                lock,
+                groups,
+                groups_lock,
+            } => build_data(
+                pob_dir.as_path(),
+                out.as_path(),
+                lock.as_deref(),
+                groups.as_path(),
+                groups_lock.as_path(),
+            ),
             DataCommand::Info { cache } => data_info(cache.as_path()),
         },
         Command::Inspect {
@@ -310,43 +326,43 @@ fn main() -> Result<()> {
     }
 }
 
-fn build_data(pob_dir: &Path, out: &Path, lock: Option<&Path>) -> Result<()> {
-    let mut data = poe_data::from_pob_dir(pob_dir)
-        .with_context(|| format!("importing PoB data from {}", pob_dir.display()))?;
-    if let Some(lock) = lock {
-        apply_lock(&mut data.version, lock)?;
+fn build_data(
+    pob_dir: &Path,
+    out: &Path,
+    lock: Option<&Path>,
+    groups: &Path,
+    groups_lock: &Path,
+) -> Result<()> {
+    if !groups.is_file() {
+        anyhow::bail!(
+            "exclusive mod groups file {} is missing; run `python -m tools.lock_repoe_data` first",
+            groups.display()
+        );
     }
+    let mut data = poe_data::from_pob_dir_with_groups(pob_dir, groups).with_context(|| {
+        format!(
+            "importing PoB data from {} and mod groups from {}",
+            pob_dir.display(),
+            groups.display()
+        )
+    })?;
+    if let Some(lock) = lock {
+        poe_data::apply_lock_metadata(&mut data.version, lock)
+            .with_context(|| format!("reading lock file {}", lock.display()))?;
+    }
+    poe_data::apply_groups_lock_metadata(&mut data.version, groups_lock)
+        .with_context(|| format!("reading groups lock file {}", groups_lock.display()))?;
     save_cache(&data, out).with_context(|| format!("writing cache to {}", out.display()))?;
     println!(
-        "built {} mods, {} bases, {} trade stats, {} essences -> {}",
+        "built {} mods ({} with exclusive groups, {} without), {} bases, {} trade stats, {} essences -> {}",
         data.mods.len(),
+        data.version.groups_matched,
+        data.version.groups_unmatched,
         data.bases.len(),
         data.trade_stats.len(),
         data.essences.len(),
         out.display()
     );
-    Ok(())
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct LockFile {
-    source: LockSource,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct LockSource {
-    repo: String,
-    commit: String,
-    commit_date: String,
-}
-
-fn apply_lock(version: &mut DataVersion, path: &std::path::Path) -> Result<()> {
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("reading lock file {}", path.display()))?;
-    let lock: LockFile = serde_json::from_str(&text).context("parsing lock file")?;
-    version.source = lock.source.repo;
-    version.commit = lock.source.commit;
-    version.commit_date = lock.source.commit_date;
     Ok(())
 }
 
@@ -357,6 +373,12 @@ fn data_info(cache: &Path) -> Result<()> {
     println!("commit date:  {}", data.version.commit_date);
     println!("built at:     {}", data.version.built_at);
     println!("files:        {}", data.version.files);
+    println!("groups src:   {}", data.version.groups_source);
+    println!("groups commit:{}", data.version.groups_commit);
+    println!("groups date:  {}", data.version.groups_commit_date);
+    println!("groups game:  {}", data.version.groups_version);
+    println!("groups matched:   {}", data.version.groups_matched);
+    println!("groups unmatched: {}", data.version.groups_unmatched);
     println!("mods:         {}", data.mods.len());
     println!("bases:        {}", data.bases.len());
     println!("trade stats:  {}", data.trade_stats.len());
@@ -430,8 +452,10 @@ fn load_data(cache: &Path) -> Result<poe_data::PobData> {
 
     let lock = Path::new("data/pob-lock.json");
     let data_dir = Path::new("data/pob");
+    let groups_lock = Path::new("data/repoe-lock.json");
+    let groups_dir = Path::new("data/repoe");
     eprintln!(
-        "Data cache {} is missing or outdated; downloading pinned Path of Building data...",
+        "Data cache {} is missing or outdated; downloading pinned Path of Building and RePoE data...",
         cache.display()
     );
     let mut progress = |progress: poe_data::DataProgress| {
@@ -445,8 +469,15 @@ fn load_data(cache: &Path) -> Result<poe_data::PobData> {
             );
         }
     };
-    let outcome = poe_data::ensure_cache(lock, data_dir, cache, Some(&mut progress))
-        .with_context(|| format!("building data cache {}", cache.display()))?;
+    let outcome = poe_data::ensure_cache_with_groups(
+        lock,
+        data_dir,
+        groups_lock,
+        groups_dir,
+        cache,
+        Some(&mut progress),
+    )
+    .with_context(|| format!("building data cache {}", cache.display()))?;
     eprintln!(
         "Data cache built: {} files, {} downloaded, {} reused",
         outcome.files, outcome.downloaded, outcome.skipped

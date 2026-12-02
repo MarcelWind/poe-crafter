@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "source": {
+    "repo": "https://github.com/repoe-fork/repoe-fork.github.io",
+    "ref": "master",
+    "commit": "ec2ce829d57ce019bf0a8eb259df1c76909f7dc9",
+    "commit_date": "2026-12-01T03:28:57Z",
+    "game_version": "3.30.0.6",
+    "raw_base": "https://raw.githubusercontent.com/repoe-fork/repoe-fork.github.io/ec2ce829d57ce019bf0a8eb259df1c76909f7dc9",
+    "license": "Game data (c) Grinding Gear Games; RePoE extraction tooling"
+  },
+  "policy": {
+    "pinned": true,
+    "update": "manual; re-run python -m tools.lock_repoe_data against a reviewed export",
+    "note": "Only the mod 'groups' field is consumed. No data files are redistributed in this repository."
+  },
+  "fetched_at": "2026-12-02T17:44:22Z",
+  "files": [
+    {
+      "path": "data/mods.json",
+      "size": 35012781,
+      "sha256": "4a4c274bc6a3559314f89336d0e2c5b4dc6b33939e8d4a464532f59f4a719402",
+      "purpose": "exclusive mod groups"
+    }
+  ]
+}

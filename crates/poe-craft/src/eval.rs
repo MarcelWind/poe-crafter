@@ -284,6 +284,7 @@ mod tests {
         StateMod {
             slot,
             group: group.to_string(),
+            exclusive_groups: vec![],
             affix: String::new(),
             tier: Some(tier),
             values: vec![value],
@@ -379,6 +380,7 @@ mod tests {
         let mod_entry = StateMod {
             slot: Slot::Prefix,
             group: "AddedPhysicalDamage".to_string(),
+            exclusive_groups: vec![],
             affix: String::new(),
             tier: Some(1),
             values: vec![5.0, 15.0],

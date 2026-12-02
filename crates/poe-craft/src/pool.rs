@@ -6,6 +6,7 @@ use poe_data::{BaseItem, Mod, ModDomain, ModType, PobData};
 use poe_item::normalize_mod_text;
 use thiserror::Error;
 
+use crate::conflict::{conflict_key, mods_conflict, UsedMods};
 use crate::plan::{BaseSpec, Goal, Plan, Requirement, Slot};
 use crate::state::StateMod;
 use poe_timing::Rng;
@@ -22,6 +23,12 @@ pub enum PoolError {
     NoMods,
     #[error("{label}: {reason}")]
     ImpossibleRequirement { label: String, reason: String },
+    #[error("{label} conflicts with {other}: both use mod group {group}")]
+    ConflictingRequirements {
+        label: String,
+        other: String,
+        group: String,
+    },
     #[error("base {base} does not support the {influence} influence")]
     InfluenceUnsupported { base: String, influence: String },
 }
@@ -33,6 +40,13 @@ struct BaseModInfo {
     affix: String,
     level: i64,
     tier: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConflictProfile {
+    pub group: String,
+    pub exclusive_groups: Vec<String>,
+    pub slot: Slot,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +62,7 @@ pub struct PoolMod {
     pub mod_id: String,
     pub slot: Slot,
     pub group: String,
+    pub exclusive_groups: Vec<String>,
     pub affix: String,
     pub level: i64,
     pub tier: u32,
@@ -60,6 +75,7 @@ pub struct RolledMod {
     pub mod_id: String,
     pub slot: Slot,
     pub group: String,
+    pub exclusive_groups: Vec<String>,
     pub affix: String,
     pub tier: u32,
     pub values: Vec<f64>,
@@ -71,6 +87,7 @@ impl RolledMod {
         StateMod {
             slot: self.slot,
             group: self.group.clone(),
+            exclusive_groups: self.exclusive_groups.clone(),
             affix: self.affix.clone(),
             tier: Some(self.tier),
             values: self.values.clone(),
@@ -90,8 +107,8 @@ pub struct Pool {
     pub suffix_weight: f64,
     prefix_cumulative: Vec<f64>,
     suffix_cumulative: Vec<f64>,
-    prefix_group_weight: HashMap<String, f64>,
-    suffix_group_weight: HashMap<String, f64>,
+    prefix_conflicts: ConflictIndex,
+    suffix_conflicts: ConflictIndex,
     excluded_mods: Vec<BaseModInfo>,
 }
 
@@ -165,6 +182,7 @@ impl Pool {
                     Slot::Suffix
                 },
                 group: entry.group.clone(),
+                exclusive_groups: entry.exclusive_groups.clone(),
                 affix: entry.affix.clone(),
                 level: entry.level,
                 tier,
@@ -193,8 +211,8 @@ impl Pool {
             item_level,
             prefix_cumulative: cumulative(&prefixes),
             suffix_cumulative: cumulative(&suffixes),
-            prefix_group_weight: group_weights(&prefixes),
-            suffix_group_weight: group_weights(&suffixes),
+            prefix_conflicts: ConflictIndex::new(&prefixes),
+            suffix_conflicts: ConflictIndex::new(&suffixes),
             prefix_weight,
             suffix_weight,
             prefixes,
@@ -228,7 +246,131 @@ impl Pool {
                 &format!("{step}{}", requirement_label(requirement, "weighted")),
             )?;
         }
-        self.validate_required_layout(goal, caps, step_name)
+        self.validate_required_layout(goal, caps, step_name)?;
+        self.validate_conflicts_and_score(goal, caps, step_name)
+    }
+
+    /// Per-requirement conflict profiles shared with the Plan editor so the
+    /// warnings use the same candidate set as validation.
+    pub fn requirement_conflict_profiles(&self, requirement: &Requirement) -> Vec<ConflictProfile> {
+        self.requirement_profiles(requirement)
+    }
+
+    fn validate_conflicts_and_score(
+        &self,
+        goal: &Goal,
+        caps: (u8, u8),
+        step_name: Option<&str>,
+    ) -> Result<(), PoolError> {
+        let step = step_prefix(step_name);
+        let required_profiles = goal
+            .required
+            .iter()
+            .map(|requirement| self.requirement_profiles(requirement))
+            .collect::<Vec<_>>();
+        if required_profiles.iter().any(Vec::is_empty) {
+            // Individual requirement validation reports these.
+            return Ok(());
+        }
+
+        let needs_score = goal.min_score > 0 && !goal.weighted.is_empty();
+        let weighted_profiles = if needs_score {
+            goal.weighted
+                .iter()
+                .map(|requirement| self.requirement_profiles(requirement))
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        if weighted_profiles.iter().any(Vec::is_empty) {
+            return Ok(());
+        }
+
+        let max_prefixes =
+            usize::from(goal.max_prefixes.unwrap_or(caps.0)).min(usize::from(caps.0));
+        let max_suffixes =
+            usize::from(goal.max_suffixes.unwrap_or(caps.1)).min(usize::from(caps.1));
+        let required_weight = goal
+            .required
+            .iter()
+            .map(|requirement| i64::from(requirement.weight))
+            .sum::<i64>();
+        let mut chosen = Vec::new();
+        let mut best = None;
+        search_required_assignments(
+            &required_profiles,
+            &weighted_profiles,
+            &goal.weighted,
+            required_weight,
+            0,
+            0,
+            0,
+            max_prefixes,
+            max_suffixes,
+            &mut chosen,
+            &mut best,
+        );
+
+        match best {
+            Some(score) => {
+                if needs_score && i64::from(goal.min_score) > score {
+                    return Err(PoolError::ImpossibleRequirement {
+                        label: format!("{step}goal"),
+                        reason: format!(
+                            "min_score {} exceeds conflict-free reachable score {score}",
+                            goal.min_score
+                        ),
+                    });
+                }
+                Ok(())
+            }
+            None => {
+                if goal.required.len() >= 2 {
+                    return Err(required_conflict_error(
+                        &goal.required,
+                        &required_profiles,
+                        &step,
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn requirement_profiles(&self, requirement: &Requirement) -> Vec<ConflictProfile> {
+        let mut profiles = Vec::new();
+        for entry in self.candidates(requirement.slot) {
+            if !matches_group_affix(requirement, entry) {
+                continue;
+            }
+            if let Some(min_tier) = requirement.min_tier {
+                if entry.tier > min_tier {
+                    continue;
+                }
+            }
+            if (requirement.min_value.is_some() || requirement.min_percentile.is_some())
+                && !value_reachable(
+                    entry,
+                    requirement.value_index,
+                    requirement.min_value,
+                    requirement.value_average,
+                )
+            {
+                continue;
+            }
+            if !profiles.iter().any(|profile: &ConflictProfile| {
+                profile.group == entry.group
+                    && profile.exclusive_groups == entry.exclusive_groups
+                    && profile.slot == entry.slot
+            }) {
+                profiles.push(ConflictProfile {
+                    group: entry.group.clone(),
+                    exclusive_groups: entry.exclusive_groups.clone(),
+                    slot: entry.slot,
+                });
+            }
+        }
+        profiles
     }
 
     fn validate_required_layout(
@@ -496,7 +638,7 @@ impl Pool {
         &'s self,
         slot: Slot,
         rng: &mut Rng,
-        used_groups: &[&str],
+        used: &UsedMods<'_>,
     ) -> Option<&'s PoolMod> {
         let (candidates, cumulative, total) = match slot {
             Slot::Prefix => (&self.prefixes, &self.prefix_cumulative, self.prefix_weight),
@@ -507,14 +649,14 @@ impl Pool {
             return None;
         }
 
-        // Rejection sampling is cheap because an item has at most six groups.
+        // Rejection sampling is cheap because an item has at most six mods.
         for _ in 0..12 {
             let roll = rng.next_f64() * total;
             let index = cumulative
                 .partition_point(|value| *value < roll)
                 .min(candidates.len() - 1);
             let entry = &candidates[index];
-            if !group_used(entry, used_groups) {
+            if !used.blocks(&entry.group, &entry.exclusive_groups) {
                 return Some(entry);
             }
         }
@@ -522,7 +664,7 @@ impl Pool {
         // Fallback for very restrictive group sets.
         let available = candidates
             .iter()
-            .filter(|entry| !group_used(entry, used_groups))
+            .filter(|entry| !used.blocks(&entry.group, &entry.exclusive_groups))
             .map(|entry| entry.weight)
             .sum::<f64>();
         if available <= 0.0 {
@@ -530,7 +672,7 @@ impl Pool {
         }
         let mut roll = rng.next_f64() * available;
         for entry in candidates {
-            if group_used(entry, used_groups) {
+            if used.blocks(&entry.group, &entry.exclusive_groups) {
                 continue;
             }
             roll -= entry.weight;
@@ -544,29 +686,283 @@ impl Pool {
     pub fn choose_slot(
         &self,
         rng: &mut Rng,
-        used_groups: &[&str],
+        used: &UsedMods<'_>,
         open_prefixes: u8,
         open_suffixes: u8,
     ) -> Option<Slot> {
-        let mut prefix_weight = 0.0;
-        if open_prefixes > 0 {
-            prefix_weight =
-                self.prefix_weight - used_weight(&self.prefix_group_weight, used_groups);
-        }
-        let mut suffix_weight = 0.0;
-        if open_suffixes > 0 {
-            suffix_weight =
-                self.suffix_weight - used_weight(&self.suffix_group_weight, used_groups);
-        }
-        let total = prefix_weight.max(0.0) + suffix_weight.max(0.0);
+        let prefix_weight = if open_prefixes > 0 {
+            (self.prefix_weight - self.prefix_conflicts.blocked_weight(&self.prefixes, used))
+                .max(0.0)
+        } else {
+            0.0
+        };
+        let suffix_weight = if open_suffixes > 0 {
+            (self.suffix_weight - self.suffix_conflicts.blocked_weight(&self.suffixes, used))
+                .max(0.0)
+        } else {
+            0.0
+        };
+        let total = prefix_weight + suffix_weight;
         if total <= 0.0 {
             return None;
         }
-        if rng.next_f64() * total < prefix_weight.max(0.0) {
+        if rng.next_f64() * total < prefix_weight {
             Some(Slot::Prefix)
         } else {
             Some(Slot::Suffix)
         }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ConflictIndex {
+    families: HashMap<String, Vec<usize>>,
+    groups: HashMap<String, Vec<usize>>,
+}
+
+impl ConflictIndex {
+    fn new(entries: &[PoolMod]) -> Self {
+        let mut index = Self::default();
+        for (position, entry) in entries.iter().enumerate() {
+            if !entry.group.is_empty() {
+                index
+                    .families
+                    .entry(entry.group.clone())
+                    .or_insert_with(Vec::new)
+                    .push(position);
+            }
+            for group in &entry.exclusive_groups {
+                if !group.is_empty() {
+                    index
+                        .groups
+                        .entry(group.clone())
+                        .or_insert_with(Vec::new)
+                        .push(position);
+                }
+            }
+        }
+        index
+    }
+
+    fn blocked_weight(&self, entries: &[PoolMod], used: &UsedMods<'_>) -> f64 {
+        let mut blocked = Vec::new();
+        for family in used.families() {
+            if let Some(positions) = self.families.get(*family) {
+                blocked.extend_from_slice(positions);
+            }
+        }
+        for group in used.groups() {
+            if let Some(positions) = self.groups.get(*group) {
+                blocked.extend_from_slice(positions);
+            }
+        }
+        blocked.sort_unstable();
+        blocked.dedup();
+        blocked
+            .into_iter()
+            .map(|position| entries[position].weight)
+            .sum()
+    }
+}
+
+fn required_conflict_error(
+    requirements: &[Requirement],
+    profiles: &[Vec<ConflictProfile>],
+    step: &str,
+) -> PoolError {
+    for (left_index, left_profiles) in profiles.iter().enumerate() {
+        for (right_index, right_profiles) in profiles.iter().enumerate().skip(left_index + 1) {
+            let mut all_conflict = true;
+            let mut shared = None;
+            for left in left_profiles {
+                for right in right_profiles {
+                    match conflict_key(
+                        &left.group,
+                        &left.exclusive_groups,
+                        &right.group,
+                        &right.exclusive_groups,
+                    ) {
+                        Some(key) => {
+                            shared.get_or_insert(key);
+                        }
+                        None => all_conflict = false,
+                    }
+                }
+            }
+            if all_conflict {
+                if let Some(group) = shared {
+                    return PoolError::ConflictingRequirements {
+                        label: format!(
+                            "{step}{}",
+                            requirement_label(&requirements[left_index], "required")
+                        ),
+                        other: requirement_label(&requirements[right_index], "required"),
+                        group,
+                    };
+                }
+            }
+        }
+    }
+    PoolError::ImpossibleRequirement {
+        label: format!("{step}required mods"),
+        reason: "contain mutually exclusive mod groups".to_string(),
+    }
+}
+
+fn profile_conflicts(left: &ConflictProfile, right: &ConflictProfile) -> bool {
+    mods_conflict(
+        &left.group,
+        &left.exclusive_groups,
+        &right.group,
+        &right.exclusive_groups,
+    )
+}
+
+fn profile_slot_fits(
+    profile: &ConflictProfile,
+    prefixes: usize,
+    suffixes: usize,
+    max_prefixes: usize,
+    max_suffixes: usize,
+) -> bool {
+    match profile.slot {
+        Slot::Prefix => prefixes < max_prefixes,
+        Slot::Suffix => suffixes < max_suffixes,
+        Slot::Any => false,
+    }
+}
+
+fn add_profile_slot(profile: &ConflictProfile, prefixes: &mut usize, suffixes: &mut usize) {
+    match profile.slot {
+        Slot::Prefix => *prefixes += 1,
+        Slot::Suffix => *suffixes += 1,
+        Slot::Any => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_required_assignments(
+    required: &[Vec<ConflictProfile>],
+    weighted: &[Vec<ConflictProfile>],
+    weighted_requirements: &[Requirement],
+    required_weight: i64,
+    index: usize,
+    prefixes: usize,
+    suffixes: usize,
+    max_prefixes: usize,
+    max_suffixes: usize,
+    chosen: &mut Vec<ConflictProfile>,
+    best: &mut Option<i64>,
+) {
+    if index == required.len() {
+        let mut weighted_best = 0i64;
+        search_weighted(
+            weighted,
+            weighted_requirements,
+            0,
+            prefixes,
+            suffixes,
+            max_prefixes,
+            max_suffixes,
+            0,
+            chosen,
+            &mut weighted_best,
+        );
+        let total = required_weight + weighted_best;
+        *best = Some(best.map_or(total, |current| current.max(total)));
+        return;
+    }
+
+    for profile in &required[index] {
+        if !profile_slot_fits(profile, prefixes, suffixes, max_prefixes, max_suffixes) {
+            continue;
+        }
+        if chosen.iter().any(|other| profile_conflicts(profile, other)) {
+            continue;
+        }
+        let mut next_prefixes = prefixes;
+        let mut next_suffixes = suffixes;
+        add_profile_slot(profile, &mut next_prefixes, &mut next_suffixes);
+        chosen.push(profile.clone());
+        search_required_assignments(
+            required,
+            weighted,
+            weighted_requirements,
+            required_weight,
+            index + 1,
+            next_prefixes,
+            next_suffixes,
+            max_prefixes,
+            max_suffixes,
+            chosen,
+            best,
+        );
+        chosen.pop();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_weighted(
+    weighted: &[Vec<ConflictProfile>],
+    requirements: &[Requirement],
+    index: usize,
+    prefixes: usize,
+    suffixes: usize,
+    max_prefixes: usize,
+    max_suffixes: usize,
+    current: i64,
+    chosen: &mut Vec<ConflictProfile>,
+    best: &mut i64,
+) {
+    if index == weighted.len() {
+        *best = (*best).max(current);
+        return;
+    }
+
+    let remaining = requirements[index..]
+        .iter()
+        .map(|requirement| i64::from(requirement.weight).max(0))
+        .sum::<i64>();
+    if current + remaining <= *best {
+        return;
+    }
+
+    search_weighted(
+        weighted,
+        requirements,
+        index + 1,
+        prefixes,
+        suffixes,
+        max_prefixes,
+        max_suffixes,
+        current,
+        chosen,
+        best,
+    );
+    for profile in &weighted[index] {
+        if !profile_slot_fits(profile, prefixes, suffixes, max_prefixes, max_suffixes) {
+            continue;
+        }
+        if chosen.iter().any(|other| profile_conflicts(profile, other)) {
+            continue;
+        }
+        let mut next_prefixes = prefixes;
+        let mut next_suffixes = suffixes;
+        add_profile_slot(profile, &mut next_prefixes, &mut next_suffixes);
+        chosen.push(profile.clone());
+        search_weighted(
+            weighted,
+            requirements,
+            index + 1,
+            next_prefixes,
+            next_suffixes,
+            max_prefixes,
+            max_suffixes,
+            current + i64::from(requirements[index].weight),
+            chosen,
+            best,
+        );
+        chosen.pop();
     }
 }
 
@@ -605,23 +1001,6 @@ fn cumulative(entries: &[PoolMod]) -> Vec<f64> {
             total
         })
         .collect()
-}
-
-fn group_weights(entries: &[PoolMod]) -> HashMap<String, f64> {
-    let mut weights = HashMap::new();
-    for entry in entries {
-        if !entry.group.is_empty() {
-            *weights.entry(entry.group.clone()).or_insert(0.0) += entry.weight;
-        }
-    }
-    weights
-}
-
-fn used_weight(weights: &HashMap<String, f64>, used_groups: &[&str]) -> f64 {
-    used_groups
-        .iter()
-        .filter_map(|group| weights.get(*group))
-        .sum()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -681,10 +1060,6 @@ fn feasible_required_layout(
         }
     }
     false
-}
-
-fn group_used(entry: &PoolMod, used_groups: &[&str]) -> bool {
-    !entry.group.is_empty() && used_groups.contains(&entry.group.as_str())
 }
 
 fn step_prefix(step_name: Option<&str>) -> String {
@@ -964,6 +1339,7 @@ impl PoolMod {
             mod_id: self.mod_id.clone(),
             slot: self.slot,
             group: self.group.clone(),
+            exclusive_groups: self.exclusive_groups.clone(),
             affix: self.affix.clone(),
             tier: self.tier,
             values,
@@ -976,6 +1352,7 @@ impl PoolMod {
         StateMod {
             slot: self.slot,
             group: self.group.clone(),
+            exclusive_groups: self.exclusive_groups.clone(),
             affix: self.affix.clone(),
             tier: Some(self.tier),
             values,
@@ -1024,6 +1401,7 @@ mod tests {
             stat_texts: vec![text.to_string()],
             level,
             group: group.to_string(),
+            exclusive_groups: vec![],
             weight_keys: vec!["ring".to_string(), "default".to_string()],
             weight_values: vec![weight, 0],
             weight_multiplier_keys: vec![],
@@ -1129,6 +1507,7 @@ mod tests {
             stat_texts: vec!["+(20-30) to maximum Life".to_string()],
             level: 80,
             group: "ShaperLife".to_string(),
+            exclusive_groups: vec![],
             weight_keys: vec!["ring_shaper".to_string(), "default".to_string()],
             weight_values: vec![1000, 0],
             weight_multiplier_keys: vec![],
@@ -1332,6 +1711,7 @@ mod tests {
             mod_id: "Test".to_string(),
             slot: Slot::Prefix,
             group: "AddedPhysicalDamage".to_string(),
+            exclusive_groups: vec![],
             affix: String::new(),
             level: 1,
             tier: 1,
@@ -1357,6 +1737,7 @@ mod tests {
             mod_id: "Test".to_string(),
             slot: Slot::Prefix,
             group: "AddedPhysicalDamage".to_string(),
+            exclusive_groups: vec![],
             affix: String::new(),
             level: 1,
             tier: 1,
@@ -1426,10 +1807,231 @@ mod tests {
     fn picks_avoid_used_groups() {
         let pool = Pool::from_plan(&data(), &plan()).unwrap();
         let mut rng = Rng::new(1);
-        let picked = pool.pick(Slot::Prefix, &mut rng, &[]).unwrap();
-        let used = vec![picked.group.as_str()];
+        let picked = pool.pick(Slot::Prefix, &mut rng, &UsedMods::new()).unwrap();
+        let mut used = UsedMods::new();
+        used.insert(&picked.group, &picked.exclusive_groups);
         let next = pool.pick(Slot::Prefix, &mut rng, &used);
         assert!(next.is_none());
+    }
+
+    fn exclusive_mod(id: &str, group: &str, affix: &str, text: &str, exclusive: &str) -> Mod {
+        let mut entry = test_mod(id, ModType::Prefix, group, affix, 1, text, 1000);
+        entry.exclusive_groups = vec![exclusive.to_string()];
+        entry
+    }
+
+    #[test]
+    fn exclusive_group_conflict_fails_validation() {
+        let mut data = data();
+        data.mods.push(exclusive_mod(
+            "Spell",
+            "WeaponSpellDamage",
+            "Apprentice's",
+            "10% increased Spell Damage",
+            "WeaponCasterDamagePrefix",
+        ));
+        data.mods.push(exclusive_mod(
+            "Fire",
+            "FireDamageWeaponPrefix",
+            "Searing",
+            "10% increased Fire Damage",
+            "WeaponCasterDamagePrefix",
+        ));
+
+        let mut plan = plan();
+        plan.goal.required = vec![
+            Requirement {
+                slot: Slot::Prefix,
+                group: Some("WeaponSpellDamage".to_string()),
+                ..Requirement::default()
+            },
+            Requirement {
+                slot: Slot::Prefix,
+                group: Some("FireDamageWeaponPrefix".to_string()),
+                ..Requirement::default()
+            },
+        ];
+        plan.goal.min_prefixes = Some(2);
+        plan.goal.max_prefixes = Some(2);
+
+        match Pool::from_plan(&data, &plan) {
+            Err(PoolError::ConflictingRequirements { group, .. }) => {
+                assert_eq!(group, "WeaponCasterDamagePrefix");
+            }
+            other => panic!("expected an exclusive-group conflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn exclusive_group_allows_separate_groups() {
+        let mut data = data();
+        data.mods.push(exclusive_mod(
+            "ChaosGems",
+            "GlobalChaosGemLevel",
+            "Provocateur's",
+            "+1 to Level of all Chaos Skill Gems",
+            "GlobalDamageTypeGemLevel",
+        ));
+        data.mods.push(exclusive_mod(
+            "AllGems",
+            "GlobalSkillGemLevel",
+            "Exalter's",
+            "+1 to Level of all Skill Gems",
+            "GlobalSkillGemLevel",
+        ));
+
+        let mut plan = plan();
+        plan.goal.required = vec![
+            Requirement {
+                slot: Slot::Prefix,
+                group: Some("GlobalChaosGemLevel".to_string()),
+                ..Requirement::default()
+            },
+            Requirement {
+                slot: Slot::Prefix,
+                group: Some("GlobalSkillGemLevel".to_string()),
+                ..Requirement::default()
+            },
+        ];
+        plan.goal.min_prefixes = Some(2);
+        plan.goal.max_prefixes = Some(2);
+
+        assert!(Pool::from_plan(&data, &plan).is_ok());
+    }
+
+    #[test]
+    fn conflicting_weighted_mods_cannot_reach_min_score() {
+        let mut data = data();
+        data.mods.push(exclusive_mod(
+            "Spell",
+            "WeaponSpellDamage",
+            "Apprentice's",
+            "10% increased Spell Damage",
+            "WeaponCasterDamagePrefix",
+        ));
+        data.mods.push(exclusive_mod(
+            "Fire",
+            "FireDamageWeaponPrefix",
+            "Searing",
+            "10% increased Fire Damage",
+            "WeaponCasterDamagePrefix",
+        ));
+
+        let weighted = |group: &str| Requirement {
+            slot: Slot::Prefix,
+            group: Some(group.to_string()),
+            weight: 10,
+            ..Requirement::default()
+        };
+        let mut plan = plan();
+        plan.goal.required.clear();
+        plan.goal.weighted = vec![
+            weighted("WeaponSpellDamage"),
+            weighted("FireDamageWeaponPrefix"),
+        ];
+        plan.goal.min_score = 20;
+        plan.goal.max_prefixes = Some(3);
+
+        match Pool::from_plan(&data, &plan) {
+            Err(PoolError::ImpossibleRequirement { reason, .. }) => {
+                assert!(reason.contains("conflict-free reachable score"));
+            }
+            other => panic!("expected an unreachable min_score, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compatible_weighted_mods_can_reach_min_score() {
+        let mut data = data();
+        data.mods.push(exclusive_mod(
+            "Spell",
+            "WeaponSpellDamage",
+            "Apprentice's",
+            "10% increased Spell Damage",
+            "WeaponCasterDamagePrefix",
+        ));
+
+        let weighted = |group: &str| Requirement {
+            slot: Slot::Prefix,
+            group: Some(group.to_string()),
+            weight: 10,
+            ..Requirement::default()
+        };
+        let mut plan = plan();
+        plan.goal.required.clear();
+        plan.goal.weighted = vec![weighted("Life"), weighted("WeaponSpellDamage")];
+        plan.goal.min_score = 20;
+        plan.goal.max_prefixes = Some(3);
+
+        if let Err(error) = Pool::from_plan(&data, &plan) {
+            panic!("expected a reachable min_score, got {error}");
+        }
+    }
+
+    #[test]
+    fn conflict_validation_respects_slot_caps() {
+        let mut data = data();
+        data.mods
+            .push(exclusive_mod("A", "GroupA", "A", "A prefix", "Shared"));
+        data.mods.push(test_mod(
+            "B",
+            ModType::Prefix,
+            "GroupB",
+            "B",
+            1,
+            "B prefix",
+            1000,
+        ));
+        let mut suffix = test_mod("C", ModType::Suffix, "GroupB", "C", 1, "C suffix", 1000);
+        suffix.exclusive_groups = vec!["Shared".to_string()];
+        data.mods.push(suffix);
+
+        let mut plan = plan();
+        plan.goal.required = vec![
+            Requirement {
+                slot: Slot::Prefix,
+                group: Some("GroupA".to_string()),
+                ..Requirement::default()
+            },
+            Requirement {
+                slot: Slot::Any,
+                group: Some("GroupB".to_string()),
+                ..Requirement::default()
+            },
+        ];
+        plan.goal.min_prefixes = Some(1);
+        plan.goal.max_prefixes = Some(1);
+        plan.goal.max_suffixes = Some(3);
+
+        assert!(Pool::from_plan(&data, &plan).is_err());
+    }
+
+    #[test]
+    fn picks_avoid_exclusive_group_peers() {
+        let mut data = data();
+        data.mods = vec![
+            exclusive_mod(
+                "Spell",
+                "WeaponSpellDamage",
+                "Apprentice's",
+                "10% increased Spell Damage",
+                "WeaponCasterDamagePrefix",
+            ),
+            exclusive_mod(
+                "Fire",
+                "FireDamageWeaponPrefix",
+                "Searing",
+                "10% increased Fire Damage",
+                "WeaponCasterDamagePrefix",
+            ),
+        ];
+        let pool = Pool::from_spec(&data, &plan().base).unwrap();
+        let mut rng = Rng::new(7);
+        let picked = pool.pick(Slot::Prefix, &mut rng, &UsedMods::new()).unwrap();
+
+        let mut used = UsedMods::new();
+        used.insert(&picked.group, &picked.exclusive_groups);
+        assert!(pool.pick(Slot::Prefix, &mut rng, &used).is_none());
     }
 
     #[test]
@@ -1442,6 +2044,7 @@ mod tests {
                 mod_id: "Life1".to_string(),
                 slot: Slot::Prefix,
                 group: "Life".to_string(),
+                exclusive_groups: vec![],
                 affix: "Hale".to_string(),
                 tier: 1,
                 values: vec![85.0],
@@ -1477,6 +2080,7 @@ mod tests {
             stat_texts: vec!["Test".to_string()],
             level: 1,
             group: "Test".to_string(),
+            exclusive_groups: vec![],
             weight_keys: vec!["default".to_string()],
             weight_values: vec![100],
             weight_multiplier_keys: vec![

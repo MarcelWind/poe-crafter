@@ -30,6 +30,8 @@ impl CraftRarity {
 pub struct StateMod {
     pub slot: Slot,
     pub group: String,
+    #[serde(default)]
+    pub exclusive_groups: Vec<String>,
     pub affix: String,
     pub tier: Option<u32>,
     pub values: Vec<f64>,
@@ -119,6 +121,7 @@ impl ItemState {
             mods.push(StateMod {
                 slot,
                 group: matched.group.clone(),
+                exclusive_groups: matched.exclusive_groups.clone(),
                 affix: matched.affix.clone(),
                 tier: matched.tier,
                 values,

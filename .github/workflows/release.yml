@@ -41,6 +41,7 @@ jobs:
           Copy-Item CHANGELOG.md $stage
           New-Item -ItemType Directory -Force -Path "$stage/data" | Out-Null
           Copy-Item data/pob-lock.json "$stage/data/pob-lock.json"
+          Copy-Item data/repoe-lock.json "$stage/data/repoe-lock.json"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/poe-crafter-windows-x64.zip" -Force
 
       - name: Publish GitHub release
