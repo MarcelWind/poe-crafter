@@ -13,7 +13,7 @@ use thiserror::Error;
 
 use poe_craft::{
     evaluate, next_action, step_action_is_primary, Goal, GoalEvaluation, NextAction, PlanFile,
-    StepRunner,
+    StepRunner, StepTransition,
 };
 use poe_data::PobData;
 use poe_item::{parse_item, ParsedItem, Rarity, Resolver};
@@ -111,6 +111,8 @@ pub struct SessionProgress {
     pub evaluation: Option<GoalEvaluation>,
     pub elapsed_seconds: f64,
     pub warning: Option<String>,
+    pub primary: bool,
+    pub accepted: bool,
 }
 
 pub type ProgressSink = Box<dyn FnMut(SessionProgress)>;
@@ -321,14 +323,32 @@ impl<'a> CraftSession<'a> {
         }
     }
 
-    fn after_action(&mut self, state: &poe_craft::ItemState, action: NextAction) {
-        if let PlanFile::Steps(build) = &self.plan {
-            let index = self.runner.current_step;
-            let primary = build
+    fn after_action(
+        &mut self,
+        state: &poe_craft::ItemState,
+        action: NextAction,
+    ) -> Option<(bool, StepTransition)> {
+        match &self.plan {
+            PlanFile::Steps(build) => {
+                let index = self.runner.current_step;
+                let primary = build
+                    .steps
+                    .get(index)
+                    .is_some_and(|step| step_action_is_primary(step.action, action));
+                let transition = self.runner.after_action(build, state, primary);
+                Some((primary, transition))
+            }
+            PlanFile::Legacy(_) => None,
+        }
+    }
+
+    fn step_has_goal(&self, index: usize) -> bool {
+        match &self.plan {
+            PlanFile::Steps(build) => build
                 .steps
                 .get(index)
-                .is_some_and(|step| step_action_is_primary(step.action, action));
-            self.runner.after_action(build, state, primary);
+                .is_some_and(|step| step.goal.is_some()),
+            PlanFile::Legacy(_) => false,
         }
     }
 
@@ -417,6 +437,8 @@ impl<'a> CraftSession<'a> {
             evaluation: Some(current.evaluation.clone()),
             elapsed_seconds: start.elapsed().as_secs_f64(),
             warning: None,
+            primary: false,
+            accepted: false,
         });
         let mut same_fingerprint = 0u32;
         let mut steps = 0u32;
@@ -535,8 +557,18 @@ impl<'a> CraftSession<'a> {
                 if after.identity != current.identity {
                     return Err(SessionError::ItemChanged);
                 }
-                self.after_action(&after.state, action);
+                let transition = self.after_action(&after.state, action);
                 after.evaluation = self.current_evaluation(&after.state);
+                let (primary, accepted) = match transition {
+                    Some((primary, transition)) => (
+                        primary,
+                        matches!(
+                            transition,
+                            StepTransition::Advanced | StepTransition::Finished
+                        ) && self.step_has_goal(plan_step),
+                    ),
+                    None => (true, false),
+                };
                 let after_fingerprint = fingerprint(&after.text);
                 let item_changed = after_fingerprint != before_fingerprint;
                 if let Some(held) = self.held.as_mut() {
@@ -580,6 +612,8 @@ impl<'a> CraftSession<'a> {
                     evaluation: Some(after.evaluation.clone()),
                     elapsed_seconds: start.elapsed().as_secs_f64(),
                     warning: None,
+                    primary,
+                    accepted,
                 });
 
                 current = after;
@@ -676,9 +710,26 @@ impl<'a> CraftSession<'a> {
                 if after.identity != current.identity {
                     return Err(SessionError::ItemChanged);
                 }
-                if last_currency == Some(currency) {
-                    self.after_action(&after.state, action);
-                }
+                let is_last = last_currency == Some(currency);
+                let transition = if is_last {
+                    self.after_action(&after.state, action)
+                } else {
+                    None
+                };
+                let (primary, accepted) = if is_last {
+                    match transition {
+                        Some((primary, transition)) => (
+                            primary,
+                            matches!(
+                                transition,
+                                StepTransition::Advanced | StepTransition::Finished
+                            ) && self.step_has_goal(plan_step),
+                        ),
+                        None => (true, false),
+                    }
+                } else {
+                    (false, false)
+                };
                 after.evaluation = self.current_evaluation(&after.state);
                 let after_fingerprint = fingerprint(&after.text);
                 let item_changed = after_fingerprint != before_fingerprint;
@@ -746,6 +797,8 @@ impl<'a> CraftSession<'a> {
                     evaluation: Some(after.evaluation.clone()),
                     elapsed_seconds: start.elapsed().as_secs_f64(),
                     warning,
+                    primary,
+                    accepted,
                 });
 
                 current = after;
@@ -1406,7 +1459,7 @@ scour = 0.05
         let mut game = MockGame::new(no_life(), vec![with_life()], currencies(10));
         let seen = Rc::new(RefCell::new(Vec::new()));
         let sink = seen.clone();
-        let mut session = session(&data, &mut game);
+        let mut session = CraftSession::new(step_plan(), &data, &mut game, config(), None).unwrap();
         session.set_progress_sink(Box::new(move |progress| {
             sink.borrow_mut().push(progress);
         }));
@@ -1420,5 +1473,7 @@ scour = 0.05
         assert_eq!(progress[1].step_index, 0);
         assert_eq!(progress[1].currency, Some(Currency::Alt));
         assert_eq!(progress[1].currency_actions, 1);
+        assert!(progress[1].primary);
+        assert!(progress[1].accepted);
     }
 }

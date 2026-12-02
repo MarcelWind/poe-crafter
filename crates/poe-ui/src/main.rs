@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod run_stats;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +41,7 @@ use poe_session::{
     SessionProgress, SessionReport,
 };
 use poe_timing::DelaySettings;
+use run_stats::{PlanKey, ResetOutcome, RunStats};
 
 const DATA_LOCK: &str = "data/pob-lock.json";
 const DATA_DIR: &str = "data/pob";
@@ -316,8 +319,10 @@ struct PoEApp {
     calibration: Option<Calibration>,
     inspect_output: String,
     plan_output: String,
-    run_output: String,
     events: Vec<String>,
+    run_stats: RunStats,
+    run_plan_signature: Option<(String, Option<(u64, SystemTime)>)>,
+    run_plan_error: Option<String>,
     status: String,
     busy: bool,
     running: bool,
@@ -371,8 +376,10 @@ impl PoEApp {
             calibration: None,
             inspect_output: String::new(),
             plan_output: String::new(),
-            run_output: String::new(),
             events: Vec::new(),
+            run_stats: RunStats::default(),
+            run_plan_signature: None,
+            run_plan_error: None,
             status: "Ready".to_string(),
             busy: false,
             running: false,
@@ -427,6 +434,55 @@ impl PoEApp {
 
     fn plan_path(&self) -> PathBuf {
         PathBuf::from(&self.plan_path)
+    }
+
+    fn refresh_run_plan_meta(&mut self) {
+        let path = self.plan_path();
+        let signature = std::fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok().map(|modified| (meta.len(), modified)));
+        let signature = (self.plan_path.clone(), signature);
+        if self.run_plan_signature.as_ref() == Some(&signature) {
+            return;
+        }
+        self.run_plan_signature = Some(signature);
+        match PlanFile::load(&path) {
+            Ok(plan) => {
+                let legacy = matches!(plan, PlanFile::Legacy(_));
+                let steps = match &plan {
+                    PlanFile::Steps(build) => build.steps.len().max(1),
+                    PlanFile::Legacy(_) => 1,
+                };
+                let currencies = plan_currencies(&plan).unwrap_or_default();
+                let key = PlanKey {
+                    path: self.plan_path.clone(),
+                    legacy,
+                    steps,
+                    currencies: currencies.clone(),
+                };
+                if self.run_stats.configure(key, steps, currencies, legacy) {
+                    self.events.clear();
+                    self.status = "Run stats reset for the selected plan.".to_string();
+                }
+                self.run_plan_error = None;
+            }
+            Err(error) => {
+                self.run_plan_error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn reset_run_stats(&mut self) {
+        match self.run_stats.reset() {
+            ResetOutcome::CurrentOnly => {
+                self.status = "Cleared current attempt. Press Reset again to clear all run stats."
+                    .to_string();
+            }
+            ResetOutcome::All => {
+                self.events.clear();
+                self.status = "Cleared all run stats.".to_string();
+            }
+        }
     }
 
     fn calibration_path(&self) -> PathBuf {
@@ -646,14 +702,23 @@ impl PoEApp {
                 WorkerMessage::Preview(result) => {
                     self.busy = false;
                     self.running = false;
-                    self.run_output = result.unwrap_or_else(|error| error);
+                    match result {
+                        Ok(text) => {
+                            for line in text.lines() {
+                                self.push_event(format!("Preview: {line}"));
+                            }
+                            self.status = "Preview complete.".to_string();
+                        }
+                        Err(error) => {
+                            self.push_event(format!("Preview stopped: {error}"));
+                            self.status = error;
+                        }
+                    }
                     self.join_worker();
                 }
                 WorkerMessage::Progress(progress) => {
-                    self.events.push(format_progress(&progress));
-                    if self.events.len() > 200 {
-                        self.events.remove(0);
-                    }
+                    self.run_stats.record(&progress);
+                    self.push_event(format_progress(&progress));
                 }
                 WorkerMessage::StartRequested { point } => {
                     if self.running || self.busy || self.update_busy {
@@ -742,13 +807,14 @@ impl PoEApp {
                     self.busy = false;
                     match *result {
                         Ok(report) => {
-                            self.run_output = format_report(&report);
-                            self.events
-                                .push(format!("Session ended: {:?}", report.stop_reason));
+                            self.run_stats.finish(report.success);
+                            self.push_event_lines(&format_report(&report));
+                            self.status = format!("Session ended: {:?}", report.stop_reason);
                         }
                         Err(error) => {
-                            self.run_output = error.clone();
-                            self.events.push(format!("Session stopped: {error}"));
+                            self.run_stats.finish(false);
+                            self.push_event(format!("Session stopped: {error}"));
+                            self.status = error;
                         }
                     }
                     self.join_worker();
@@ -760,6 +826,19 @@ impl PoEApp {
     fn join_worker(&mut self) {
         if let Some(handle) = self.run_worker.take() {
             let _ = handle.join();
+        }
+    }
+
+    fn push_event(&mut self, event: String) {
+        self.events.push(event);
+        if self.events.len() > 200 {
+            self.events.remove(0);
+        }
+    }
+
+    fn push_event_lines(&mut self, text: &str) {
+        for line in text.lines() {
+            self.push_event(line.to_string());
         }
     }
 
@@ -2183,6 +2262,7 @@ impl PoEApp {
             }
             return;
         }
+        self.refresh_run_plan_meta();
         let item_anchor = self.pending_item_anchor.take();
         let has_legacy_item = self
             .calibration
@@ -2218,12 +2298,6 @@ impl PoEApp {
         self.cancel = Some(cancel.clone());
         self.running = true;
         self.busy = true;
-        self.events.clear();
-        self.run_output = if dry_run {
-            "Reading the current item...".to_string()
-        } else {
-            "Starting real session...".to_string()
-        };
         self.status = if dry_run {
             "Preview".to_string()
         } else {
@@ -2805,6 +2879,7 @@ impl PoEApp {
     }
 
     fn run_tab(&mut self, ui: &mut egui::Ui) {
+        self.refresh_run_plan_meta();
         ui.heading("Run");
         ui.label(format!(
             "Preview reads the item and recommends an action. Start sends mouse clicks; \
@@ -2848,6 +2923,9 @@ impl PoEApp {
                     self.start_session(false);
                 }
             }
+            if ui.add_enabled(ready, egui::Button::new("Reset")).clicked() {
+                self.reset_run_stats();
+            }
             if self.running {
                 ui.spinner();
             }
@@ -2872,17 +2950,21 @@ impl PoEApp {
         }
         ui.separator();
         ui.columns(2, |columns| {
-            columns[0].heading("Live events");
+            columns[0].heading("Result");
+            run_stats_ui(
+                &mut columns[0],
+                &self.run_stats,
+                self.run_plan_error.as_deref(),
+            );
+            columns[1].heading("Live events");
             egui::ScrollArea::vertical()
                 .id_salt("events")
                 .max_height(280.0)
-                .show(&mut columns[0], |ui| {
+                .show(&mut columns[1], |ui| {
                     for event in self.events.iter().rev() {
                         ui.monospace(event);
                     }
                 });
-            columns[1].heading("Result");
-            output(&mut columns[1], &self.run_output);
         });
     }
 }
@@ -3014,6 +3096,64 @@ fn output_block(ui: &mut egui::Ui, text: &str) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.add(egui::Label::new(egui::RichText::new(text).monospace()).wrap());
     });
+}
+
+fn format_currency_counts(counts: &BTreeMap<Currency, u64>) -> String {
+    counts
+        .iter()
+        .map(|(currency, count)| format!("{} {count}", currency.key()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn run_stats_ui(ui: &mut egui::Ui, stats: &RunStats, error: Option<&str>) {
+    if let Some(error) = error {
+        ui.colored_label(egui::Color32::RED, error);
+        return;
+    }
+    if !stats.is_configured() {
+        ui.label("Load a plan to show run stats.");
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!("Current attempt: {}", stats.current.attempts));
+        ui.separator();
+        ui.label(format!("Successes: {}", stats.total_successes));
+        ui.separator();
+        ui.label(format!("Attempts: {}", stats.total_attempts));
+    });
+    if !stats.current.currency.is_empty() {
+        ui.small(format!(
+            "Current spend: {}",
+            format_currency_counts(&stats.current.currency)
+        ));
+    }
+    ui.separator();
+    egui::ScrollArea::both()
+        .id_salt("run_stats_scroll")
+        .max_height(280.0)
+        .show(ui, |ui| {
+            egui::Grid::new("run_stats_grid")
+                .striped(true)
+                .spacing([12.0, 4.0])
+                .show(ui, |ui| {
+                    ui.strong("Step");
+                    ui.strong("Successes/Attempts");
+                    for currency in &stats.currencies {
+                        ui.strong(currency.key()).on_hover_text(currency.label());
+                    }
+                    ui.end_row();
+                    for (index, step) in stats.steps.iter().enumerate() {
+                        ui.monospace((index + 1).to_string());
+                        ui.monospace(format!("{}/{}", step.successes, step.attempts));
+                        for currency in &stats.currencies {
+                            let count = step.currency.get(currency).copied().unwrap_or(0);
+                            ui.monospace(count.to_string());
+                        }
+                        ui.end_row();
+                    }
+                });
+        });
 }
 
 fn vision_targets() -> [VisionTarget; 6] {
@@ -5674,6 +5814,8 @@ mod tests {
             evaluation: None,
             elapsed_seconds: 48.5,
             warning: None,
+            primary: true,
+            accepted: false,
         };
         assert_eq!(
             format_progress(&progress),
