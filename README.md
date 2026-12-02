@@ -104,7 +104,8 @@ Debug builds check but do not install updates. Set
 `POE_CRAFTER_ALLOW_DEBUG_UPDATE=1` only when testing the updater from a debug
 build. The first release with the updater must be installed manually.
 
-Release publishing is documented in `docs/releasing.md`.
+Release publishing is documented in `docs/releasing.md`. Release history is
+documented in `CHANGELOG.md`.
 
 ## Calibration
 

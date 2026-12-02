@@ -38,7 +38,7 @@ jobs:
           Copy-Item target/release/poe.exe $stage
           Copy-Item config.example.toml $stage
           Copy-Item README.md $stage
-          Copy-Item plans $stage -Recurse
+          Copy-Item CHANGELOG.md $stage
           New-Item -ItemType Directory -Force -Path "$stage/data" | Out-Null
           Copy-Item data/pob-lock.json "$stage/data/pob-lock.json"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/poe-crafter-windows-x64.zip" -Force

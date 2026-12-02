@@ -1,0 +1,67 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.3.0] - 2026-12-02
+
+### Added
+
+- Rebuilt the Plan tab around mandatory step goals and mod-driven constraints.
+- Mod search selection now supports Required/Weighted targeting, cross-list
+  moves, duplicate prevention, tier replacement, and click-to-toggle removal.
+- Accepted tier ranges are highlighted in mod search; selecting T4 marks T1-T4.
+- Prefix/suffix count constraints are authored as pseudo-mods in the step goal.
+- Special multi-value handling: armour and weapon hybrids use the relevant
+  value, added damage uses the average of the roll pair, and other multi-value
+  mods keep an explicit value selector.
+- `Min Weight` is shown in the weighted section and aligned with the per-mod
+  weight columns.
+- Descriptive plan validation messages with step names, mod identities, base
+  availability, item-level requirements, tier gaps, value feasibility, and
+  slot-layout reasons.
+- Live simulation progress with cancellation/stop support.
+- Break-aware Run tab stats for attempts, currency, and per-step successes.
+- Tray icon and window controls: hidden taskbar entry, tray menu, global
+  minimize/restore hotkeys, and an always-on-top setting.
+- Horizontal menu option and footer status.
+- Automatic settings saving.
+- Optional cost computation with persisted per-currency prices and a toggle
+  between chaos-per-currency and currency-per-chaos price entry.
+
+### Changed
+
+- Restructured the Plan and Simulate tabs.
+- Plan step goals are now mandatory; the `Accept goal` checkbox is gone.
+- Removed the per-step `Max attempts` control from the Plan editor.
+- `Min score` is now `Min Weight`.
+- Run controls were simplified, and activation latency was reduced with a
+  configurable post-click settle time.
+- Timing bounds are derived from `mean_ms` and `deviation_ms`; legacy
+  `min_ms`/`max_ms` fields are ignored.
+- Item and currency reads always use the game's built-in `Ctrl+C`; the copy
+  hotkey is no longer configurable.
+- Improved live run log clarity.
+
+### Fixed
+
+- Restart steps that accept the current rarity now reuse the existing item
+  instead of unnecessarily restarting.
+- Tier numbers now use the full base-eligible tier ladder, so low item levels
+  show the true tier of the highest rollable mod instead of renumbering it to
+  T1. Live item tier estimation follows the same rule.
+- Plan validation now distinguishes mods that do not exist on the base from
+  mods that require a higher item level.
+- Fixed Plan tab row layouts so mod text, tier/value controls, and the
+  `Min Weight`/weight columns stay readable and aligned.
+- Release packaging now includes `CHANGELOG.md` and no longer expects the
+  untracked local `plans/` directory.
+
+### Removed
+
+- Removed obsolete advanced stash helper resources and tracked example plans
+  from the repository.
+
+[0.3.0]: https://github.com/MarcelWind/poe-crafter/compare/v0.2.0...v0.3.0

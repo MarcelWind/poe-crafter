@@ -2508,7 +2508,7 @@ dependencies = [
 
 [[package]]
 name = "poe-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2524,7 +2524,7 @@ dependencies = [
 
 [[package]]
 name = "poe-craft"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "poe-data",
  "poe-item",
@@ -2536,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "poe-data"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rmp-serde",
  "serde",
@@ -2548,7 +2548,7 @@ dependencies = [
 
 [[package]]
 name = "poe-input"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clipboard-win",
  "image",
@@ -2562,7 +2562,7 @@ dependencies = [
 
 [[package]]
 name = "poe-item"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "poe-data",
  "serde",
@@ -2571,7 +2571,7 @@ dependencies = [
 
 [[package]]
 name = "poe-session"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "poe-craft",
  "poe-data",
@@ -2583,7 +2583,7 @@ dependencies = [
 
 [[package]]
 name = "poe-timing"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2592,7 +2592,7 @@ dependencies = [
 
 [[package]]
 name = "poe-ui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "poe-craft",
@@ -2610,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "poe-update"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "semver",
  "serde",

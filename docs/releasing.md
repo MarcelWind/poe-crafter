@@ -17,8 +17,9 @@ a ZIP, staged outside the install directory, and installed by the new
   binaries, and starts the updated UI from the install directory.
 - `config.toml`, `delays.toml`, `calibration.toml`, `plans/`, `logs/`, and the
   data cache are never replaced by the updater.
-- `config.example.toml` and `data/pob-lock.json` are included in a fresh install
-  ZIP, but are not copied over an existing user install.
+- `config.example.toml`, `README.md`, `CHANGELOG.md`, and `data/pob-lock.json`
+  are included in a fresh install ZIP, but are not copied over an existing user
+  install.
 - Debug builds check for releases but do not install them. Set
   `POE_CRAFTER_ALLOW_DEBUG_UPDATE=1` to exercise installs from a debug build.
 
@@ -27,8 +28,9 @@ releases can update themselves.
 
 ## Publishing a release
 
-1. Bump `[workspace.package] version` in `Cargo.toml`.
-2. Commit the version bump.
+1. Bump `[workspace.package] version` in `Cargo.toml` and add a `CHANGELOG.md`
+   entry.
+2. Commit the version bump and changelog.
 3. Tag and push:
 
    ```powershell
@@ -41,7 +43,7 @@ The tag triggers `.github/workflows/release.yml`. The workflow:
 1. Fails if the tag does not match the Cargo version.
 2. Builds `poe-ui.exe` and `poe.exe` in release mode.
 3. Creates a portable ZIP containing the binaries, `config.example.toml`,
-   `README.md`, `plans/`, and `data/pob-lock.json`.
+   `README.md`, `CHANGELOG.md`, and `data/pob-lock.json`.
 4. Uploads `poe-crafter-windows-x64.zip` to the GitHub release.
 
 Use `v*` tags only for stable releases. The client uses GitHub's `latest`
