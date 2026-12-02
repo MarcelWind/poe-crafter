@@ -311,9 +311,7 @@ impl StepRunner {
     }
 
     pub fn target_goal<'a>(&self, plan: &'a BuildPlan) -> Option<&'a Goal> {
-        plan.steps
-            .get(self.current_step)
-            .and_then(|step| step.goal.as_ref())
+        plan.steps.get(self.current_step).map(|step| &step.goal)
     }
 
     pub fn observe(&mut self, plan: &BuildPlan, state: &ItemState) {
@@ -327,11 +325,7 @@ impl StepRunner {
                 self.finished = true;
                 return;
             };
-            if step
-                .goal
-                .as_ref()
-                .is_some_and(|goal| evaluate(goal, state).satisfied)
-            {
+            if evaluate(&step.goal, state).satisfied {
                 self.advance();
             } else {
                 return;
@@ -399,11 +393,7 @@ impl StepRunner {
             self.finished = true;
             return StepTransition::Finished;
         };
-        let accepted = step.goal.is_none()
-            || step
-                .goal
-                .as_ref()
-                .is_some_and(|goal| evaluate(goal, state).satisfied);
+        let accepted = evaluate(&step.goal, state).satisfied;
         if accepted {
             self.advance();
             if self.current_step >= plan.steps.len() {
@@ -475,10 +465,7 @@ impl StepRunner {
                             && match augment {
                                 AugmentMode::Never => false,
                                 AugmentMode::Always => true,
-                                AugmentMode::IfNeeded => step
-                                    .goal
-                                    .as_ref()
-                                    .is_some_and(|goal| evaluate(goal, state).score > 0),
+                                AugmentMode::IfNeeded => evaluate(&step.goal, state).score > 0,
                             };
                         Some(if should_augment {
                             NextAction::Augment
@@ -500,19 +487,7 @@ impl StepRunner {
                     (state.rarity == CraftRarity::Normal).then_some(NextAction::Alch)
                 }
                 StepAction::Scour => {
-                    if state.rarity == CraftRarity::Normal {
-                        if step.goal.is_none() {
-                            self.advance();
-                            if self.current_step >= plan.steps.len() {
-                                self.finished = true;
-                                return NextAction::Stop;
-                            }
-                            continue;
-                        }
-                        None
-                    } else {
-                        Some(NextAction::Scour)
-                    }
+                    (state.rarity != CraftRarity::Normal).then_some(NextAction::Scour)
                 }
                 StepAction::ScourAlch => match state.rarity {
                     CraftRarity::Normal => Some(NextAction::Alch),
@@ -685,12 +660,7 @@ impl BuildSimulator {
             if matches!(
                 transition,
                 StepTransition::Advanced | StepTransition::Finished
-            ) && self
-                .plan
-                .steps
-                .get(step_index)
-                .is_some_and(|step| step.goal.is_some())
-            {
+            ) {
                 if let Some(value) = step_accepts.get_mut(step_index) {
                     *value += 1;
                 }
@@ -1752,7 +1722,7 @@ mod tests {
             steps: vec![crate::build::PlanStep {
                 name: "life".to_string(),
                 action: StepAction::Alt,
-                goal: Some(legacy.goal),
+                goal: legacy.goal,
                 on_fail: OnFail::Restart,
                 max_attempts: Some(1000),
                 augment: AugmentMode::Never,

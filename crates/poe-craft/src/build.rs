@@ -87,7 +87,7 @@ pub struct PlanStep {
     pub name: String,
     pub action: StepAction,
     #[serde(default)]
-    pub goal: Option<Goal>,
+    pub goal: Goal,
     #[serde(default)]
     pub on_fail: OnFail,
     #[serde(default)]
@@ -249,15 +249,8 @@ impl BuildPlan {
             if step.max_attempts == Some(0) {
                 errors.push(format!("{label}.max_attempts must be > 0"));
             }
-            if step.action.is_loop() && step.goal.is_none() {
-                errors.push(format!(
-                    "{label} uses a loop action and needs an accept goal"
-                ));
-            }
-            if let Some(goal) = &step.goal {
-                Plan::validate_goal_shape(goal, &mut errors);
-                validate_goal_for_caps(goal, step.action.caps(), &label, &mut errors);
-            }
+            Plan::validate_goal_shape(&step.goal, &mut errors);
+            validate_goal_for_caps(&step.goal, step.action.caps(), &label, &mut errors);
             if !step.action.input_allowed(current) {
                 errors.push(format!(
                     "{label} action {} cannot start from {:?} (input {:?})",
@@ -267,11 +260,6 @@ impl BuildPlan {
                 ));
             }
             current = step.action.output_rarity();
-        }
-        if let Some(last) = self.steps.last() {
-            if last.goal.is_none() {
-                errors.push("the last step needs an accept goal".to_string());
-            }
         }
 
         if errors.is_empty() {
@@ -285,10 +273,8 @@ impl BuildPlan {
     pub fn validate_pool(&self, data: &PobData) -> Result<Pool, BuildError> {
         let pool = Pool::from_spec(data, &self.base)?;
         for (index, step) in self.steps.iter().enumerate() {
-            if let Some(goal) = &step.goal {
-                pool.validate_goal(goal, step.action.caps())
-                    .map_err(|error| BuildError::Invalid(format!("steps[{index}]: {error}")))?;
-            }
+            pool.validate_goal(&step.goal, step.action.caps())
+                .map_err(|error| BuildError::Invalid(format!("steps[{index}]: {error}")))?;
         }
         Ok(pool)
     }
@@ -311,7 +297,7 @@ impl BuildPlan {
     }
 
     pub fn final_goal(&self) -> Option<&Goal> {
-        self.steps.last().and_then(|step| step.goal.as_ref())
+        self.steps.last().map(|step| &step.goal)
     }
 }
 
@@ -543,7 +529,7 @@ mod tests {
             steps: vec![PlanStep {
                 name: "life".to_string(),
                 action: StepAction::Alt,
-                goal: Some(Goal {
+                goal: Goal {
                     min_prefixes: Some(1),
                     required: vec![Requirement {
                         slot: Slot::Prefix,
@@ -551,7 +537,7 @@ mod tests {
                         ..Requirement::default()
                     }],
                     ..Goal::default()
-                }),
+                },
                 on_fail: OnFail::Restart,
                 max_attempts: Some(1000),
                 augment: AugmentMode::Never,
@@ -571,23 +557,18 @@ mod tests {
     #[test]
     fn rejects_magic_step_that_needs_required_and_open_prefixes() {
         let mut plan = minimal_plan();
-        plan.steps[0].goal.as_mut().unwrap().min_open_prefixes = Some(1);
+        plan.steps[0].goal.min_open_prefixes = Some(1);
         assert!(plan.validate_shape().is_err());
     }
 
     #[test]
     fn rejects_magic_step_with_two_prefixes() {
         let mut plan = minimal_plan();
-        plan.steps[0]
-            .goal
-            .as_mut()
-            .unwrap()
-            .required
-            .push(Requirement {
-                slot: Slot::Prefix,
-                group: Some("Life2".to_string()),
-                ..Requirement::default()
-            });
+        plan.steps[0].goal.required.push(Requirement {
+            slot: Slot::Prefix,
+            group: Some("Life2".to_string()),
+            ..Requirement::default()
+        });
         assert!(plan.validate_shape().is_err());
     }
 

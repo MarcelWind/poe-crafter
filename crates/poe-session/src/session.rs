@@ -344,10 +344,7 @@ impl<'a> CraftSession<'a> {
 
     fn step_has_goal(&self, index: usize) -> bool {
         match &self.plan {
-            PlanFile::Steps(build) => build
-                .steps
-                .get(index)
-                .is_some_and(|step| step.goal.is_some()),
+            PlanFile::Steps(build) => build.steps.get(index).is_some(),
             PlanFile::Legacy(_) => false,
         }
     }

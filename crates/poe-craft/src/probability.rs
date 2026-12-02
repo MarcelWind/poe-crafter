@@ -89,9 +89,7 @@ pub fn analytic_estimates(plan: &BuildPlan, pool: &Pool) -> Vec<Option<StepEstim
     let Some(step) = plan.steps.first() else {
         return estimates;
     };
-    let Some(goal) = step.goal.as_ref() else {
-        return estimates;
-    };
+    let goal = &step.goal;
     if !goal.weighted.is_empty()
         || goal.min_score != 0
         || goal.required.len() != 1

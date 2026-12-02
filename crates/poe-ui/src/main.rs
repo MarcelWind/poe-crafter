@@ -3882,9 +3882,9 @@ impl BuilderState {
             steps: vec![PlanStep {
                 name: "Step 1".to_string(),
                 action: StepAction::Alt,
-                goal: Some(default_goal()),
+                goal: default_goal(),
                 on_fail: OnFail::Restart,
-                max_attempts: Some(50_000),
+                max_attempts: None,
                 augment: AugmentMode::IfNeeded,
             }],
             costs: Costs::default(),
@@ -4492,15 +4492,8 @@ impl BuilderState {
                                     ui.selectable_value(&mut step.on_fail, OnFail::Abort, "abort");
                                 });
                         });
-                        ui.horizontal(|ui| {
-                            let mut limited = step.max_attempts.is_some();
-                            if ui.checkbox(&mut limited, "Max attempts").changed() {
-                                step.max_attempts = limited.then_some(50_000);
-                            }
-                            if let Some(limit) = &mut step.max_attempts {
-                                ui.add(egui::DragValue::new(limit).range(1..=10_000_000));
-                            }
-                            if step.action == StepAction::AltAug {
+                        if step.action == StepAction::AltAug {
+                            ui.horizontal(|ui| {
                                 ui.label("Augment");
                                 egui::ComboBox::from_id_salt(("builder_aug", index))
                                     .selected_text(format!("{:?}", step.augment))
@@ -4521,20 +4514,9 @@ impl BuilderState {
                                             "always",
                                         );
                                     });
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            let mut has_accept = step.goal.is_some();
-                            if ui.checkbox(&mut has_accept, "Accept goal").changed() {
-                                step.goal = has_accept.then(default_goal);
-                            }
-                            if step.goal.is_none() {
-                                ui.small("one-shot step advances after the action");
-                            }
-                        });
-                        if let Some(goal) = &mut step.goal {
-                            edit_goal(ui, goal);
+                            });
                         }
+                        edit_goal(ui, &mut step.goal);
                     });
             });
             self.plan.steps[index] = step;
@@ -4550,9 +4532,9 @@ impl BuilderState {
                 self.plan.steps.push(PlanStep {
                     name: format!("Step {}", self.plan.steps.len() + 1),
                     action: StepAction::Alt,
-                    goal: Some(default_goal()),
+                    goal: default_goal(),
                     on_fail: OnFail::Restart,
-                    max_attempts: Some(50_000),
+                    max_attempts: None,
                     augment: AugmentMode::IfNeeded,
                 });
                 self.active_step = self.plan.steps.len() - 1;
@@ -4587,6 +4569,12 @@ impl BuilderState {
                 });
             ui.checkbox(&mut self.mod_weighted, "Weighted");
         });
+        let active_goal = self
+            .plan
+            .steps
+            .get(self.active_step)
+            .map(|step| step.goal.clone());
+        let mod_slot = self.mod_slot;
         let mut chosen = None;
         if let Some(pool) = &self.pool {
             let results = pool.search(&self.mod_query, self.mod_slot, usize::MAX);
@@ -4626,6 +4614,27 @@ impl BuilderState {
                 .id_salt("builder_mods")
                 .max_height(280.0)
                 .show(ui, |ui| {
+                    let mut count_rows = false;
+                    for kind in CountKind::ALL {
+                        if !kind.available_for(mod_slot) {
+                            continue;
+                        }
+                        if !count_rows {
+                            ui.label("Counts");
+                            count_rows = true;
+                        }
+                        let current = active_goal.as_ref().and_then(|goal| kind.get(goal));
+                        let text = match current {
+                            Some(value) => format!("{} (>= {value})", kind.label()),
+                            None => kind.label().to_string(),
+                        };
+                        if ui.selectable_label(current.is_some(), text).clicked() {
+                            chosen = Some(ModChoice::Count(kind));
+                        }
+                    }
+                    if count_rows {
+                        ui.separator();
+                    }
                     for group in groups.iter().take(50) {
                         egui::CollapsingHeader::new(group.text.as_str())
                             .id_salt(("builder_mod_group", group.key.as_str()))
@@ -4635,7 +4644,7 @@ impl BuilderState {
                                         .selectable_label(false, pool_mod_tier_label(entry))
                                         .clicked()
                                     {
-                                        chosen = Some(Requirement {
+                                        chosen = Some(ModChoice::Requirement(Requirement {
                                             slot: entry.slot,
                                             group: Some(entry.group.clone()),
                                             affix: None,
@@ -4645,7 +4654,7 @@ impl BuilderState {
                                             value_index: 0,
                                             weight: 1,
                                             label: None,
-                                        });
+                                        }));
                                     }
                                 }
                             });
@@ -4654,13 +4663,23 @@ impl BuilderState {
         } else {
             ui.label("Pool is unavailable; fix the base or influences first.");
         }
-        if let Some(requirement) = chosen {
+        if let Some(choice) = chosen {
             if let Some(step) = self.plan.steps.get_mut(self.active_step) {
-                let goal = step.goal.get_or_insert_with(default_goal);
-                if self.mod_weighted {
-                    goal.weighted.push(requirement);
-                } else {
-                    goal.required.push(requirement);
+                match choice {
+                    ModChoice::Requirement(requirement) => {
+                        let goal = &mut step.goal;
+                        if self.mod_weighted {
+                            goal.weighted.push(requirement);
+                        } else {
+                            goal.required.push(requirement);
+                        }
+                    }
+                    ModChoice::Count(kind) => {
+                        let goal = &mut step.goal;
+                        if kind.get(goal).is_none() {
+                            kind.set(goal, Some(1));
+                        }
+                    }
                 }
                 self.rebuild_pool();
             }
@@ -4673,6 +4692,68 @@ fn default_goal() -> Goal {
         min_prefixes: Some(1),
         ..Goal::default()
     }
+}
+
+/// Goal counts are edited through pseudo-mod entries so the step's mod lists
+/// are the single place that defines what the item must look like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CountKind {
+    Prefixes,
+    Suffixes,
+    OpenPrefixes,
+    OpenSuffixes,
+}
+
+impl CountKind {
+    const ALL: [CountKind; 4] = [
+        CountKind::Prefixes,
+        CountKind::Suffixes,
+        CountKind::OpenPrefixes,
+        CountKind::OpenSuffixes,
+    ];
+
+    fn slot(self) -> Slot {
+        match self {
+            CountKind::Prefixes | CountKind::OpenPrefixes => Slot::Prefix,
+            CountKind::Suffixes | CountKind::OpenSuffixes => Slot::Suffix,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            CountKind::Prefixes => "Number of prefixes",
+            CountKind::Suffixes => "Number of suffixes",
+            CountKind::OpenPrefixes => "Number of open prefixes",
+            CountKind::OpenSuffixes => "Number of open suffixes",
+        }
+    }
+
+    fn available_for(self, slot: Slot) -> bool {
+        slot == Slot::Any || slot == self.slot()
+    }
+
+    fn get(self, goal: &Goal) -> Option<u8> {
+        match self {
+            CountKind::Prefixes => goal.min_prefixes,
+            CountKind::Suffixes => goal.min_suffixes,
+            CountKind::OpenPrefixes => goal.min_open_prefixes,
+            CountKind::OpenSuffixes => goal.min_open_suffixes,
+        }
+    }
+
+    fn set(self, goal: &mut Goal, value: Option<u8>) {
+        match self {
+            CountKind::Prefixes => goal.min_prefixes = value,
+            CountKind::Suffixes => goal.min_suffixes = value,
+            CountKind::OpenPrefixes => goal.min_open_prefixes = value,
+            CountKind::OpenSuffixes => goal.min_open_suffixes = value,
+        }
+    }
+}
+
+enum ModChoice {
+    Requirement(Requirement),
+    Count(CountKind),
 }
 
 fn all_step_actions() -> [StepAction; 9] {
@@ -4761,18 +4842,6 @@ fn pool_mod_tier_label(entry: &PoolMod) -> String {
     label
 }
 
-fn optional_u8(ui: &mut egui::Ui, label: &str, value: &mut Option<u8>, default: u8) {
-    ui.horizontal(|ui| {
-        let mut enabled = value.is_some();
-        if ui.checkbox(&mut enabled, label).changed() {
-            *value = enabled.then_some(default);
-        }
-        if let Some(value) = value {
-            ui.add(egui::DragValue::new(value).range(0..=3));
-        }
-    });
-}
-
 fn optional_u32(ui: &mut egui::Ui, label: &str, value: &mut Option<u32>, default: u32) {
     ui.horizontal(|ui| {
         let mut enabled = value.is_some();
@@ -4798,20 +4867,38 @@ fn optional_f64(ui: &mut egui::Ui, label: &str, value: &mut Option<f64>, default
 }
 
 fn edit_goal(ui: &mut egui::Ui, goal: &mut Goal) {
+    ui.separator();
+    ui.label("Required");
+    edit_count_requirements(ui, goal);
+    edit_requirement_rows(ui, &mut goal.required, false);
+    edit_requirements(ui, "Weighted", &mut goal.weighted, true);
     ui.horizontal_wrapped(|ui| {
-        optional_u8(ui, "min prefixes", &mut goal.min_prefixes, 1);
-        optional_u8(ui, "max prefixes", &mut goal.max_prefixes, 1);
-        optional_u8(ui, "min suffixes", &mut goal.min_suffixes, 1);
-        optional_u8(ui, "max suffixes", &mut goal.max_suffixes, 1);
-    });
-    ui.horizontal_wrapped(|ui| {
-        optional_u8(ui, "min open prefixes", &mut goal.min_open_prefixes, 1);
-        optional_u8(ui, "min open suffixes", &mut goal.min_open_suffixes, 1);
         ui.label("Min score");
         ui.add(egui::DragValue::new(&mut goal.min_score).range(0..=1000));
     });
-    edit_requirements(ui, "Required", &mut goal.required, false);
-    edit_requirements(ui, "Weighted", &mut goal.weighted, true);
+}
+
+/// Pseudo-mod rows for the selected count constraints. They live in the
+/// required list so counts are authored the same way as every other goal.
+fn edit_count_requirements(ui: &mut egui::Ui, goal: &mut Goal) {
+    for kind in CountKind::ALL {
+        let Some(value) = kind.get(goal) else {
+            continue;
+        };
+        let mut value = value;
+        let mut remove = false;
+        ui.push_id(("count_requirement", kind.label()), |ui| {
+            ui.horizontal(|ui| {
+                ui.label(format!("{:?}", kind.slot()));
+                ui.label(kind.label());
+                ui.add(egui::DragValue::new(&mut value).range(1..=3));
+                if ui.button("Remove").clicked() {
+                    remove = true;
+                }
+            });
+        });
+        kind.set(goal, (!remove).then_some(value));
+    }
 }
 
 fn edit_requirements(
@@ -4822,12 +4909,16 @@ fn edit_requirements(
 ) {
     ui.separator();
     ui.label(title);
+    edit_requirement_rows(ui, requirements, weighted);
+}
+
+fn edit_requirement_rows(ui: &mut egui::Ui, requirements: &mut Vec<Requirement>, weighted: bool) {
     let mut remove = None;
     for (index, requirement) in requirements.iter_mut().enumerate() {
-        ui.push_id((title, index), |ui| {
+        ui.push_id((weighted, index), |ui| {
             ui.horizontal(|ui| {
                 ui.label(format!("{}. Slot", index + 1));
-                egui::ComboBox::from_id_salt((title, index, "slot"))
+                egui::ComboBox::from_id_salt((weighted, index, "slot"))
                     .selected_text(format!("{:?}", requirement.slot))
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut requirement.slot, Slot::Prefix, "prefix");

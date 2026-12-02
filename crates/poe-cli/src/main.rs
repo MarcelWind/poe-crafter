@@ -523,16 +523,11 @@ fn print_build_summary(plan: &BuildPlan, summary: &poe_craft::BuildSummary) {
     );
     for (index, step) in plan.steps.iter().enumerate() {
         println!(
-            "  steps[{}]: {} | {} | on_fail {:?} | accept {}",
+            "  steps[{}]: {} | {} | on_fail {:?}",
             index,
             step.name,
             step.action.label(),
             step.on_fail,
-            if step.goal.is_some() {
-                "yes"
-            } else {
-                "no (advance)"
-            }
         );
     }
 }

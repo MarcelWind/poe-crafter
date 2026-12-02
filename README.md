@@ -208,6 +208,6 @@ min_tier = 2
 
 Run `poe plan validate plans/es-boots-alt-regal-steps.toml` for validation and analytic estimates, or `poe plan simulate ...` for Monte Carlo per-step probabilities. The UI **Plan** tab authors and saves schema 2 plans, and the **Simulate** tab validates and simulates them.
 
-Valid step actions: `transmute`, `alt`, `alt_aug`, `augment`, `regal`, `alch`, `scour`, `scour_alch`, `chaos`. Loop actions require an accept goal. One-shot steps use `on_fail = "restart" | "continue" | "abort"`.
+Valid step actions: `transmute`, `alt`, `alt_aug`, `augment`, `regal`, `alch`, `scour`, `scour_alch`, `chaos`. Every step has an acceptance goal; `on_fail = "restart" | "continue" | "abort"` controls what happens when an action does not satisfy it.
 
 Schema 1 plans remain supported. Old data caches are rebuilt automatically because the cache now carries a schema header.
