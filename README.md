@@ -214,6 +214,6 @@ Run `poe plan validate plans/es-boots-alt-regal-steps.toml` for validation and a
 
 When the plan uses a concrete base, up to two distinct classic influences can be selected. An influence adds that base's PoB influence spawn tags to the explicit pool, enabling the matching influence-specific mods with their own weights. Live runs block an item whose influence set differs from the plan; `poe plan check` reports the mismatch as a warning.
 
-Valid step actions: `transmute`, `alt`, `alt_aug`, `augment`, `regal`, `alch`, `scour`, `scour_alch`, `chaos`. Every step has an acceptance goal; `on_fail = "restart" | "continue" | "abort"` controls what happens when an action does not satisfy it.
+Valid step actions: `transmute`, `alt`, `alt_aug`, `augment`, `regal`, `alch`, `exalt`, `scour`, `scour_alch`, `chaos`, `annul`. Every step has an acceptance goal; `on_fail = "restart" | "continue" | "abort"` controls what happens when an action does not satisfy it. `exalt` is a single-use step that adds a mod to a Rare item from the remaining weighted pool; `annul` is a single-use step that removes one random explicit mod from a Magic or Rare item. Live runs automatically use one Scroll of Wisdom first when the starting item is unidentified.
 
 Schema 1 plans remain supported. Old data caches are rebuilt automatically because the cache now carries a schema header.

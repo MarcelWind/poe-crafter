@@ -2362,6 +2362,9 @@ fn currency_cost_mut(costs: &mut CostConfig, currency: Currency) -> Option<&mut 
         Currency::Regal => Some(&mut costs.regal),
         Currency::Alch => Some(&mut costs.alch),
         Currency::Scour => Some(&mut costs.scour),
+        Currency::WisdomScroll => Some(&mut costs.wisdom_scroll),
+        Currency::Exalted => Some(&mut costs.exalted),
+        Currency::Annulment => Some(&mut costs.annulment),
         Currency::Chaos => None,
     }
 }
@@ -2374,6 +2377,9 @@ fn costs_from_config(config: &CostConfig) -> Costs {
         regal: config.regal,
         alch: config.alch,
         scour: config.scour,
+        wisdom_scroll: config.wisdom_scroll,
+        exalted: config.exalted,
+        annulment: config.annulment,
         chaos: 0.0,
     }
 }
@@ -3298,6 +3304,9 @@ fn default_item_name(key: &str) -> &'static str {
         "alch" => "Orb of Alchemy",
         "scour" => "Orb of Scouring",
         "chaos" => "Chaos Orb",
+        "wisdom_scroll" => "Scroll of Wisdom",
+        "exalted" => "Exalted Orb",
+        "annulment" => "Orb of Annulment",
         _ => "Item",
     }
 }
@@ -4910,7 +4919,7 @@ enum ModChoice {
     Count(CountKind),
 }
 
-fn all_step_actions() -> [StepAction; 9] {
+fn all_step_actions() -> [StepAction; 11] {
     [
         StepAction::Transmute,
         StepAction::Alt,
@@ -4918,9 +4927,11 @@ fn all_step_actions() -> [StepAction; 9] {
         StepAction::Augment,
         StepAction::Regal,
         StepAction::Alch,
+        StepAction::Exalt,
         StepAction::Scour,
         StepAction::ScourAlch,
         StepAction::Chaos,
+        StepAction::Annul,
     ]
 }
 
@@ -6126,7 +6137,7 @@ fn run_session_inner(request: &SessionRequest) -> Result<SessionResult, String> 
     let data = load_ui_data(&request.cache)?;
     let plan = PlanFile::load(&request.plan).map_err(|error| error.to_string())?;
     let calibration = Calibration::load(&request.calibration).map_err(|error| error.to_string())?;
-    let used_currencies = plan_currencies(&plan).unwrap_or_else(|| Currency::ALL.to_vec());
+    let used_currencies = plan_currencies(&plan).unwrap_or_else(|| Currency::LEGACY.to_vec());
     if !request.dry_run {
         let required = used_currencies
             .iter()

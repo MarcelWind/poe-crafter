@@ -14,6 +14,9 @@ pub enum Currency {
     Alch,
     Scour,
     Chaos,
+    WisdomScroll,
+    Exalted,
+    Annulment,
 }
 
 impl std::fmt::Display for Currency {
@@ -23,7 +26,21 @@ impl std::fmt::Display for Currency {
 }
 
 impl Currency {
-    pub const ALL: [Currency; 7] = [
+    pub const ALL: [Currency; 10] = [
+        Currency::Transmute,
+        Currency::Alt,
+        Currency::Aug,
+        Currency::Regal,
+        Currency::Alch,
+        Currency::Scour,
+        Currency::Chaos,
+        Currency::WisdomScroll,
+        Currency::Exalted,
+        Currency::Annulment,
+    ];
+
+    /// Currencies a legacy schema-1 plan can require.
+    pub const LEGACY: [Currency; 7] = [
         Currency::Transmute,
         Currency::Alt,
         Currency::Aug,
@@ -42,6 +59,9 @@ impl Currency {
             Currency::Alch => "alch",
             Currency::Scour => "scour",
             Currency::Chaos => "chaos",
+            Currency::WisdomScroll => "wisdom_scroll",
+            Currency::Exalted => "exalted",
+            Currency::Annulment => "annulment",
         }
     }
 
@@ -54,6 +74,9 @@ impl Currency {
             Currency::Alch => "Orb of Alchemy",
             Currency::Scour => "Orb of Scouring",
             Currency::Chaos => "Chaos Orb",
+            Currency::WisdomScroll => "Scroll of Wisdom",
+            Currency::Exalted => "Exalted Orb",
+            Currency::Annulment => "Orb of Annulment",
         }
     }
 
@@ -66,6 +89,9 @@ impl Currency {
             Currency::Alch => costs.alch,
             Currency::Scour => costs.scour,
             Currency::Chaos => 1.0,
+            Currency::WisdomScroll => costs.wisdom_scroll,
+            Currency::Exalted => costs.exalted,
+            Currency::Annulment => costs.annulment,
         }
     }
 }
@@ -109,6 +135,12 @@ pub fn plan_currencies(plan: &PlanFile) -> Option<Vec<Currency>> {
             StepAction::Alch => {
                 currencies.insert(Currency::Alch);
             }
+            StepAction::Exalt => {
+                currencies.insert(Currency::Exalted);
+            }
+            StepAction::Annul => {
+                currencies.insert(Currency::Annulment);
+            }
             StepAction::Scour => {
                 currencies.insert(Currency::Scour);
             }
@@ -133,14 +165,45 @@ pub fn plan_currencies(plan: &PlanFile) -> Option<Vec<Currency>> {
 pub fn currencies_for(action: NextAction) -> Vec<Currency> {
     match action {
         NextAction::Stop => Vec::new(),
+        NextAction::Identify => vec![Currency::WisdomScroll],
         NextAction::Transmute => vec![Currency::Transmute],
         NextAction::Alt => vec![Currency::Alt],
         NextAction::Augment => vec![Currency::Aug],
         NextAction::Regal => vec![Currency::Regal],
         NextAction::Alch => vec![Currency::Alch],
+        NextAction::Exalt => vec![Currency::Exalted],
+        NextAction::Annul => vec![Currency::Annulment],
         NextAction::Chaos => vec![Currency::Chaos],
         NextAction::Scour => vec![Currency::Scour],
         NextAction::ScourAlch => vec![Currency::Scour, Currency::Alch],
         NextAction::ScourTransmute => vec![Currency::Scour, Currency::Transmute],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_currencies_include_the_new_orbs() {
+        assert_eq!(Currency::ALL.len(), 10);
+        for currency in [
+            Currency::WisdomScroll,
+            Currency::Exalted,
+            Currency::Annulment,
+        ] {
+            assert!(Currency::ALL.contains(&currency));
+        }
+    }
+
+    #[test]
+    fn legacy_currencies_exclude_the_new_orbs() {
+        for currency in [
+            Currency::WisdomScroll,
+            Currency::Exalted,
+            Currency::Annulment,
+        ] {
+            assert!(!Currency::LEGACY.contains(&currency));
+        }
     }
 }

@@ -389,7 +389,40 @@ impl<'a> CraftSession<'a> {
 
     pub fn preview(&mut self) -> Result<PreviewReport, SessionError> {
         self.check_gate()?;
-        let mut snapshot = self.read_snapshot()?;
+        let text = self.io.read_item()?;
+        if text.trim().is_empty() {
+            return Err(SessionError::UnsupportedItem(
+                "empty item clipboard text".to_string(),
+            ));
+        }
+        let parsed = parse_item(&text);
+        if !parsed.flags.identified {
+            match parsed.rarity {
+                Some(Rarity::Normal | Rarity::Magic | Rarity::Rare) => {}
+                _ => {
+                    return Err(SessionError::UnsupportedItem(
+                        "item must be normal, magic, or rare".to_string(),
+                    ));
+                }
+            }
+            let state = poe_craft::ItemState::new(poe_craft::CraftRarity::Other, parsed.item_level);
+            let evaluation = self.current_evaluation(&state);
+            let (step_index, step_name, step_total) = match self.step_info() {
+                Some((index, name, total)) => (Some(index), Some(name), Some(total)),
+                None => (None, None, None),
+            };
+            return Ok(PreviewReport {
+                item: parsed,
+                evaluation,
+                min_score: self.current_goal().map(|goal| goal.min_score).unwrap_or(0),
+                next_action: NextAction::Identify,
+                currencies: vec![Currency::WisdomScroll],
+                step_index,
+                step_name,
+                step_total,
+            });
+        }
+        let mut snapshot = self.snapshot_from_text(text)?;
         self.prepare_steps(&snapshot.state);
         snapshot.evaluation = self.current_evaluation(&snapshot.state);
         let action = if self.is_finished() {
@@ -432,6 +465,15 @@ impl<'a> CraftSession<'a> {
     fn run_inner(&mut self) -> Result<SessionReport, SessionError> {
         let start = Instant::now();
         self.check_gate()?;
+        let mut currency_actions = 0u32;
+        let mut currency_used: BTreeMap<String, u32> = BTreeMap::new();
+        let mut total_cost = 0.0f64;
+        self.identify_if_needed(
+            start,
+            &mut currency_actions,
+            &mut currency_used,
+            &mut total_cost,
+        )?;
         let mut current = self.read_snapshot()?;
         self.prepare_steps(&current.state);
         current.evaluation = self.current_evaluation(&current.state);
@@ -439,7 +481,7 @@ impl<'a> CraftSession<'a> {
         self.emit(SessionProgress {
             kind: ProgressKind::Started,
             step_index: self.current_step_index(),
-            currency_actions: 0,
+            currency_actions,
             currency: None,
             evaluation: Some(current.evaluation.clone()),
             elapsed_seconds: start.elapsed().as_secs_f64(),
@@ -449,9 +491,6 @@ impl<'a> CraftSession<'a> {
         });
         let mut same_fingerprint = 0u32;
         let mut steps = 0u32;
-        let mut currency_actions = 0u32;
-        let mut currency_used: BTreeMap<String, u32> = BTreeMap::new();
-        let mut total_cost = 0.0f64;
 
         loop {
             self.check_gate()?;
@@ -931,8 +970,97 @@ impl<'a> CraftSession<'a> {
         Ok(())
     }
 
+    fn identify_if_needed(
+        &mut self,
+        start: Instant,
+        currency_actions: &mut u32,
+        currency_used: &mut BTreeMap<String, u32>,
+        total_cost: &mut f64,
+    ) -> Result<(), SessionError> {
+        let text = self.io.read_item()?;
+        if text.trim().is_empty() {
+            return Err(SessionError::UnsupportedItem(
+                "empty item clipboard text".to_string(),
+            ));
+        }
+        let parsed = parse_item(&text);
+        if parsed.flags.identified {
+            return Ok(());
+        }
+        match parsed.rarity {
+            Some(Rarity::Normal | Rarity::Magic | Rarity::Rare) => {}
+            _ => {
+                return Err(SessionError::UnsupportedItem(
+                    "item must be normal, magic, or rare".to_string(),
+                ));
+            }
+        }
+
+        self.check_gate()?;
+        let currency = Currency::WisdomScroll;
+        self.io.prepare_source(currency)?;
+        let before = if self.config.verify_currency {
+            Some(self.io.read_currency(currency)?)
+        } else {
+            None
+        };
+        if before == Some(0) {
+            return Err(SessionError::CurrencyMissing { currency });
+        }
+        self.io.apply_currency(currency)?;
+        let after_count = if self.config.verify_currency {
+            Some(self.io.read_currency(currency)?)
+        } else {
+            None
+        };
+
+        let after = parse_item(&self.io.read_item()?);
+        if !after.flags.identified {
+            return Err(SessionError::UnsupportedItem(
+                "item is still unidentified after using a Scroll of Wisdom".to_string(),
+            ));
+        }
+        if let (Some(before), Some(after_count)) = (before, after_count) {
+            if after_count.checked_add(1) != Some(before) {
+                return Err(if after_count >= before {
+                    SessionError::CurrencyNotConsumed {
+                        currency,
+                        before,
+                        after: after_count,
+                    }
+                } else {
+                    SessionError::CurrencyCountMismatch {
+                        currency,
+                        before,
+                        after: after_count,
+                    }
+                });
+            }
+        }
+
+        *currency_actions = (*currency_actions).saturating_add(1);
+        *currency_used.entry(currency.key().to_string()).or_insert(0) += 1;
+        *total_cost += currency.cost(&self.costs);
+        self.emit(SessionProgress {
+            kind: ProgressKind::Applied,
+            step_index: self.current_step_index(),
+            currency_actions: *currency_actions,
+            currency: Some(currency),
+            evaluation: None,
+            elapsed_seconds: start.elapsed().as_secs_f64(),
+            warning: None,
+            primary: false,
+            accepted: false,
+        });
+        Ok(())
+    }
+
     fn read_snapshot(&mut self) -> Result<Snapshot, SessionError> {
         let text = self.io.read_item()?;
+        self.snapshot_from_text(text)
+    }
+
+    fn snapshot_from_text(&mut self, text: String) -> Result<Snapshot, SessionError> {
         if text.trim().is_empty() {
             return Err(SessionError::UnsupportedItem(
                 "empty item clipboard text".to_string(),
@@ -1523,6 +1651,79 @@ scour = 0.05
         assert_eq!(preview.currencies, vec![Currency::Alt]);
         assert!(game.applied.is_empty());
         assert_eq!(game.current, no_life());
+    }
+
+    #[test]
+    fn preview_reports_identify_for_unidentified_item() {
+        let data = data();
+        let unidentified =
+            "Item Class: Rings\nRarity: Magic\nTest of the Cloud\n--------\nUnidentified\n--------\n";
+        let mut wallet = currencies(10);
+        wallet.insert(Currency::WisdomScroll, 1);
+        let mut game = MockGame::new(unidentified, Vec::new(), wallet);
+        let preview = session(&data, &mut game).preview().unwrap();
+        assert_eq!(preview.next_action, NextAction::Identify);
+        assert_eq!(preview.currencies, vec![Currency::WisdomScroll]);
+        assert!(game.applied.is_empty());
+    }
+
+    #[test]
+    fn identifies_unidentified_item_before_crafting() {
+        let data = data();
+        let unidentified =
+            "Item Class: Rings\nRarity: Magic\nTest of the Cloud\n--------\nUnidentified\n--------\n";
+        let mut wallet = currencies(10);
+        wallet.insert(Currency::WisdomScroll, 1);
+        let mut game = MockGame::new(unidentified, vec![no_life(), with_life()], wallet);
+        let report = session(&data, &mut game).run().unwrap();
+        assert!(report.success);
+        assert_eq!(game.applied, vec![Currency::WisdomScroll, Currency::Alt]);
+        assert_eq!(report.currency_used.get("wisdom_scroll"), Some(&1));
+        assert_eq!(report.currency_used.get("alt"), Some(&1));
+        assert_eq!(game.currencies.get(&Currency::WisdomScroll), Some(&0));
+    }
+
+    #[test]
+    fn plan_currencies_include_exalt_and_annulment_but_not_wisdom() {
+        let plan = PlanFile::from_toml(
+            r#"
+schema = 2
+name = "rare orbs"
+start = "rare"
+
+[base]
+item_class = "Ring"
+base_names = ["Test Ring"]
+item_level = 86
+
+[[steps]]
+name = "exalt"
+action = "exalt"
+
+[steps.goal]
+min_prefixes = 1
+
+[[steps.goal.required]]
+slot = "prefix"
+group = "Life"
+
+[[steps]]
+name = "annul"
+action = "annul"
+
+[steps.goal]
+min_prefixes = 1
+
+[[steps.goal.required]]
+slot = "prefix"
+group = "Life"
+"#,
+        )
+        .unwrap();
+        let currencies = plan_currencies(&plan).unwrap();
+        assert!(currencies.contains(&Currency::Exalted));
+        assert!(currencies.contains(&Currency::Annulment));
+        assert!(!currencies.contains(&Currency::WisdomScroll));
     }
 
     #[test]

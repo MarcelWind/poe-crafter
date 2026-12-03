@@ -8,8 +8,8 @@ pub mod win32;
 pub use calibration::{
     resolve_relative, Calibration, CalibrationError, Color, CurrencyLayout, GridConfig, ImageGuard,
     ItemConfig, ItemSource, NormPoint, NormRect, PanelGuard, StripConfig, Strips, TabConfig,
-    TabLayout, TARGET_ALCH, TARGET_ALT, TARGET_AUG, TARGET_CHAOS, TARGET_ITEM, TARGET_PANEL,
-    TARGET_REGAL, TARGET_SCOUR, TARGET_TRANSMUTE,
+    TabLayout, TARGET_ALCH, TARGET_ALT, TARGET_ANNULMENT, TARGET_AUG, TARGET_CHAOS, TARGET_EXALTED,
+    TARGET_ITEM, TARGET_PANEL, TARGET_REGAL, TARGET_SCOUR, TARGET_TRANSMUTE, TARGET_WISDOM_SCROLL,
 };
 pub use config::{
     AppConfig, ConfigError, CostConfig, HotkeyConfig, ParsedHotkeys, Shortcut, UpdateConfig,

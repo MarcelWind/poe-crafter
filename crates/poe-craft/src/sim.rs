@@ -44,6 +44,9 @@ pub struct CurrencyCounts {
     pub alch: u64,
     pub scour: u64,
     pub chaos: u64,
+    pub wisdom_scroll: u64,
+    pub exalted: u64,
+    pub annulment: u64,
 }
 
 impl CurrencyCounts {
@@ -55,6 +58,9 @@ impl CurrencyCounts {
             + self.alch as f64 * costs.alch
             + self.scour as f64 * costs.scour
             + self.chaos as f64
+            + self.wisdom_scroll as f64 * costs.wisdom_scroll
+            + self.exalted as f64 * costs.exalted
+            + self.annulment as f64 * costs.annulment
     }
 
     pub fn to_map(&self) -> BTreeMap<String, f64> {
@@ -67,6 +73,9 @@ impl CurrencyCounts {
             ("alch", self.alch),
             ("scour", self.scour),
             ("chaos", self.chaos),
+            ("wisdom_scroll", self.wisdom_scroll),
+            ("exalted", self.exalted),
+            ("annulment", self.annulment),
         ] {
             if value > 0 {
                 map.insert(name.to_string(), value as f64);
@@ -88,11 +97,14 @@ pub struct RunOutcome {
 #[serde(rename_all = "snake_case")]
 pub enum NextAction {
     Stop,
+    Identify,
     Transmute,
     Alt,
     Augment,
     Regal,
     Alch,
+    Exalt,
+    Annul,
     Chaos,
     Scour,
     ScourAlch,
@@ -103,11 +115,14 @@ impl std::fmt::Display for NextAction {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {
             NextAction::Stop => "stop (goal reached)",
+            NextAction::Identify => "identify",
             NextAction::Transmute => "transmute",
             NextAction::Alt => "alteration",
             NextAction::Augment => "augment",
             NextAction::Regal => "regal",
             NextAction::Alch => "alchemy",
+            NextAction::Exalt => "exalt",
+            NextAction::Annul => "annul",
             NextAction::Chaos => "chaos",
             NextAction::Scour => "scour",
             NextAction::ScourAlch => "scour + alchemy",
@@ -259,6 +274,15 @@ impl<'a> PoolRoller<'a> {
                 .choose_slot(rng, &used, state.open_prefixes(), state.open_suffixes())?;
         let pool_mod = self.pool.pick(slot, rng, &used)?;
         Some(pool_mod.roll_state(rng))
+    }
+
+    /// Remove one explicit prefix/suffix mod uniformly, ignoring mod weight.
+    pub fn annul(&self, rng: &mut Rng, state: &mut ItemState) -> Option<StateMod> {
+        if state.mods.is_empty() {
+            return None;
+        }
+        let index = rng.index(state.mods.len());
+        Some(state.mods.remove(index))
     }
 
     pub fn regal(&self, rng: &mut Rng, state: &mut ItemState) -> Option<StateMod> {
@@ -469,6 +493,15 @@ impl StepRunner {
                 StepAction::Regal => {
                     (state.rarity == CraftRarity::Magic).then_some(NextAction::Regal)
                 }
+                StepAction::Exalt => {
+                    let has_open = state.open_prefixes() > 0 || state.open_suffixes() > 0;
+                    (state.rarity == CraftRarity::Rare && has_open).then_some(NextAction::Exalt)
+                }
+                StepAction::Annul => {
+                    (matches!(state.rarity, CraftRarity::Magic | CraftRarity::Rare)
+                        && !state.mods.is_empty())
+                    .then_some(NextAction::Annul)
+                }
                 StepAction::Alch => {
                     (state.rarity == CraftRarity::Normal).then_some(NextAction::Alch)
                 }
@@ -672,7 +705,7 @@ impl BuildSimulator {
         currency: &mut CurrencyCounts,
     ) {
         match action {
-            NextAction::Stop => {}
+            NextAction::Stop | NextAction::Identify => {}
             NextAction::Transmute => {
                 let count = weighted_count(rng, &self.plan.options.magic_mod_weights, 1);
                 if let Some(next) = self.roller().roll_magic_count(rng, count) {
@@ -697,6 +730,21 @@ impl BuildSimulator {
                 if let Some(rolled) = self.roller().regal(rng, state) {
                     state.mods.push(rolled);
                     currency.regal += 1;
+                }
+            }
+            NextAction::Exalt => {
+                if state.rarity == CraftRarity::Rare {
+                    if let Some(rolled) = self.roller().add_mod(rng, state) {
+                        state.mods.push(rolled);
+                        currency.exalted += 1;
+                    }
+                }
+            }
+            NextAction::Annul => {
+                if matches!(state.rarity, CraftRarity::Magic | CraftRarity::Rare)
+                    && self.roller().annul(rng, state).is_some()
+                {
+                    currency.annulment += 1;
                 }
             }
             NextAction::Alch => {
@@ -1471,6 +1519,9 @@ fn accumulate(total: &mut CurrencyCounts, value: &CurrencyCounts) {
     total.alch += value.alch;
     total.scour += value.scour;
     total.chaos += value.chaos;
+    total.wisdom_scroll += value.wisdom_scroll;
+    total.exalted += value.exalted;
+    total.annulment += value.annulment;
 }
 
 fn mean_map(total: &CurrencyCounts, count: u64) -> BTreeMap<String, f64> {
@@ -1594,6 +1645,7 @@ mod tests {
                 alch: 0.5,
                 scour: 0.1,
                 chaos: 1.0,
+                ..Costs::default()
             },
         }
     }
@@ -1710,6 +1762,62 @@ mod tests {
             }],
             costs: Costs::default(),
         }
+    }
+
+    #[test]
+    fn exalt_and_annul_actions_update_state_and_currency() {
+        let simulator = BuildSimulator::new(&data(), build_plan()).unwrap();
+        let mut rng = Rng::new(7);
+        let mut state = ItemState::new(CraftRarity::Rare, Some(86));
+        let mut currency = CurrencyCounts::default();
+
+        simulator.apply_action(&mut rng, &mut state, NextAction::Exalt, &mut currency);
+        assert_eq!(state.mods.len(), 1);
+        assert_eq!(currency.exalted, 1);
+
+        simulator.apply_action(&mut rng, &mut state, NextAction::Annul, &mut currency);
+        assert!(state.mods.is_empty());
+        assert_eq!(currency.annulment, 1);
+
+        simulator.apply_action(&mut rng, &mut state, NextAction::Annul, &mut currency);
+        assert_eq!(currency.annulment, 1);
+
+        let mut magic = ItemState::new(CraftRarity::Magic, Some(86));
+        simulator.apply_action(&mut rng, &mut magic, NextAction::Exalt, &mut currency);
+        assert!(magic.mods.is_empty());
+        assert_eq!(currency.exalted, 1);
+    }
+
+    #[test]
+    fn step_runner_handles_exalt_and_annul() {
+        let mut build = build_plan();
+        build.start = StartRarity::Rare;
+        build.steps[0].action = StepAction::Exalt;
+        build.steps[0].goal = Goal {
+            min_prefixes: Some(1),
+            required: vec![Requirement {
+                slot: crate::plan::Slot::Prefix,
+                group: Some("Life".to_string()),
+                ..Requirement::default()
+            }],
+            ..Goal::default()
+        };
+        let mut runner = StepRunner::new();
+        let rare = ItemState::new(CraftRarity::Rare, Some(86));
+        assert_eq!(runner.next_action(&build, &rare), NextAction::Exalt);
+
+        build.steps[0].action = StepAction::Annul;
+        let mut magic = ItemState::new(CraftRarity::Magic, Some(86));
+        magic.mods.push(StateMod {
+            slot: crate::plan::Slot::Suffix,
+            group: "ColdRes".to_string(),
+            exclusive_groups: vec![],
+            affix: "of the Cloud".to_string(),
+            tier: Some(1),
+            values: vec![40.0],
+            percentiles: vec![0.5],
+        });
+        assert_eq!(runner.next_action(&build, &magic), NextAction::Annul);
     }
 
     #[test]

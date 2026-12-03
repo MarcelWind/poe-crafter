@@ -633,6 +633,7 @@ impl GameIo for Win32GameIo {
         if !self.vision.has_tabs() {
             return Ok(());
         }
+        self.validate_item_anchor(&[currency]).map_err(map_input)?;
         self.prepare_source_tab(tab_index)?;
         // Verify the slot even when stack-count verification is disabled: a
         // wrong grid cell or tab must not be clicked.

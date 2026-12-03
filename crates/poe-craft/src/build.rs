@@ -105,9 +105,11 @@ pub enum StepAction {
     Augment,
     Regal,
     Alch,
+    Exalt,
     Scour,
     ScourAlch,
     Chaos,
+    Annul,
 }
 
 impl StepAction {
@@ -118,15 +120,18 @@ impl StepAction {
         )
     }
 
-    pub fn output_rarity(self) -> CraftRarity {
+    pub fn output_rarity(self, input: CraftRarity) -> CraftRarity {
         match self {
             StepAction::Transmute | StepAction::Alt | StepAction::AltAug | StepAction::Augment => {
                 CraftRarity::Magic
             }
-            StepAction::Regal | StepAction::Alch | StepAction::ScourAlch | StepAction::Chaos => {
-                CraftRarity::Rare
-            }
+            StepAction::Regal
+            | StepAction::Alch
+            | StepAction::ScourAlch
+            | StepAction::Chaos
+            | StepAction::Exalt => CraftRarity::Rare,
             StepAction::Scour => CraftRarity::Normal,
+            StepAction::Annul => input,
         }
     }
 
@@ -134,6 +139,8 @@ impl StepAction {
         match self {
             StepAction::Transmute | StepAction::Alch => rarity == CraftRarity::Normal,
             StepAction::Augment | StepAction::Regal => rarity == CraftRarity::Magic,
+            StepAction::Exalt => rarity == CraftRarity::Rare,
+            StepAction::Annul => matches!(rarity, CraftRarity::Magic | CraftRarity::Rare),
             StepAction::Scour => {
                 matches!(
                     rarity,
@@ -149,8 +156,8 @@ impl StepAction {
         }
     }
 
-    pub fn caps(self) -> (u8, u8) {
-        self.output_rarity().caps()
+    pub fn caps(self, input: CraftRarity) -> (u8, u8) {
+        self.output_rarity(input).caps()
     }
 
     pub fn label(self) -> &'static str {
@@ -161,9 +168,11 @@ impl StepAction {
             StepAction::Augment => "augment",
             StepAction::Regal => "regal",
             StepAction::Alch => "alchemy",
+            StepAction::Exalt => "exalt",
             StepAction::Scour => "scour",
             StepAction::ScourAlch => "scour + alchemy",
             StepAction::Chaos => "chaos",
+            StepAction::Annul => "annul",
         }
     }
 }
@@ -250,7 +259,8 @@ impl BuildPlan {
                 errors.push(format!("{label}.max_attempts must be > 0"));
             }
             Plan::validate_goal_shape(&step.goal, &mut errors);
-            validate_goal_for_caps(&step.goal, step.action.caps(), &label, &mut errors);
+            let output = step.action.output_rarity(current);
+            validate_goal_for_caps(&step.goal, output.caps(), &label, &mut errors);
             if !step.action.input_allowed(current) {
                 errors.push(format!(
                     "{label} action {} cannot start from {:?} (input {:?})",
@@ -259,7 +269,7 @@ impl BuildPlan {
                     current
                 ));
             }
-            current = step.action.output_rarity();
+            current = output;
         }
 
         if errors.is_empty() {
@@ -272,8 +282,11 @@ impl BuildPlan {
     /// Validate the base, influence set, and every step goal against the pool.
     pub fn validate_pool(&self, data: &PobData) -> Result<Pool, BuildError> {
         let pool = Pool::from_spec(data, &self.base)?;
+        let mut current = start_rarity(self.start);
         for step in &self.steps {
-            pool.validate_goal(&step.goal, step.action.caps(), Some(&step.name))?;
+            let output = step.action.output_rarity(current);
+            pool.validate_goal(&step.goal, output.caps(), Some(&step.name))?;
+            current = output;
         }
         Ok(pool)
     }
@@ -386,6 +399,9 @@ fn validate_costs(costs: &Costs, errors: &mut Vec<String>) {
         ("regal", costs.regal),
         ("alch", costs.alch),
         ("scour", costs.scour),
+        ("wisdom_scroll", costs.wisdom_scroll),
+        ("exalted", costs.exalted),
+        ("annulment", costs.annulment),
     ] {
         if !value.is_finite() || value < 0.0 {
             errors.push(format!("costs.{name} must be finite and >= 0"));
@@ -569,6 +585,43 @@ mod tests {
             ..Requirement::default()
         });
         assert!(plan.validate_shape().is_err());
+    }
+
+    #[test]
+    fn exalt_requires_rare_input() {
+        let mut plan = minimal_plan();
+        plan.steps[0].action = StepAction::Exalt;
+
+        plan.start = StartRarity::Normal;
+        assert!(plan.validate_shape().is_err());
+        plan.start = StartRarity::Magic;
+        assert!(plan.validate_shape().is_err());
+        plan.start = StartRarity::Rare;
+        assert!(plan.validate_shape().is_ok());
+    }
+
+    #[test]
+    fn annul_preserves_rarity_and_accepts_magic_or_rare() {
+        let mut plan = minimal_plan();
+        plan.steps[0].action = StepAction::Annul;
+
+        plan.start = StartRarity::Normal;
+        assert!(plan.validate_shape().is_err());
+        plan.start = StartRarity::Magic;
+        assert!(plan.validate_shape().is_ok());
+        plan.start = StartRarity::Rare;
+        assert!(plan.validate_shape().is_ok());
+
+        assert_eq!(
+            StepAction::Annul.output_rarity(CraftRarity::Magic),
+            CraftRarity::Magic
+        );
+        assert_eq!(
+            StepAction::Annul.output_rarity(CraftRarity::Rare),
+            CraftRarity::Rare
+        );
+        assert_eq!(StepAction::Annul.caps(CraftRarity::Magic), (1, 1));
+        assert_eq!(StepAction::Annul.caps(CraftRarity::Rare), (3, 3));
     }
 
     #[test]

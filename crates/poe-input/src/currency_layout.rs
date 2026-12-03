@@ -99,7 +99,7 @@ pub fn currency_tab_layout(rect: NormRect) -> TabLayout {
     }
 }
 
-/// Default client-normalized positions for the seven supported currencies.
+/// Default client-normalized positions for the supported currencies.
 /// These are derived from the reference screenshot's stash-panel crop and are
 /// intended as a starting point; drag them in the UI to match the live game.
 pub fn currency_tab_supported_defaults() -> BTreeMap<String, NormPoint> {
@@ -110,14 +110,25 @@ pub fn currency_tab_supported_defaults() -> BTreeMap<String, NormPoint> {
         610.0 / 1031.0,
     );
     let layout = currency_tab_layout(panel);
-    ["transmute", "alt", "aug", "regal", "alch", "scour", "chaos"]
-        .iter()
-        .filter_map(|key| {
-            layout
-                .slot_point(key)
-                .map(|point| ((*key).to_string(), point))
-        })
-        .collect()
+    [
+        "transmute",
+        "alt",
+        "aug",
+        "regal",
+        "alch",
+        "scour",
+        "chaos",
+        "wisdom_scroll",
+        "exalted",
+        "annulment",
+    ]
+    .iter()
+    .filter_map(|key| {
+        layout
+            .slot_point(key)
+            .map(|point| ((*key).to_string(), point))
+    })
+    .collect()
 }
 
 #[cfg(test)]
@@ -128,7 +139,18 @@ mod tests {
     fn currency_layout_has_all_slots_and_supported_keys() {
         let slots = currency_tab_slots();
         assert_eq!(slots.len(), 38);
-        for key in ["transmute", "alt", "aug", "regal", "alch", "scour", "chaos"] {
+        for key in [
+            "transmute",
+            "alt",
+            "aug",
+            "regal",
+            "alch",
+            "scour",
+            "chaos",
+            "wisdom_scroll",
+            "exalted",
+            "annulment",
+        ] {
             assert!(slots.contains_key(key), "missing {key}");
         }
         for slot in slots.values() {
@@ -139,8 +161,19 @@ mod tests {
     #[test]
     fn supported_defaults_cover_the_bot_currencies() {
         let defaults = currency_tab_supported_defaults();
-        assert_eq!(defaults.len(), 7);
-        for key in ["transmute", "alt", "aug", "regal", "alch", "scour", "chaos"] {
+        assert_eq!(defaults.len(), 10);
+        for key in [
+            "transmute",
+            "alt",
+            "aug",
+            "regal",
+            "alch",
+            "scour",
+            "chaos",
+            "wisdom_scroll",
+            "exalted",
+            "annulment",
+        ] {
             let point = defaults.get(key).unwrap();
             assert!(point.is_valid());
         }

@@ -111,7 +111,12 @@ pub fn analytic_estimates(plan: &BuildPlan, pool: &Pool) -> Vec<Option<StepEstim
         StepAction::Alch | StepAction::ScourAlch | StepAction::Chaos => {
             &plan.options.rare_mod_weights[..]
         }
-        StepAction::Augment | StepAction::Regal | StepAction::Scour | StepAction::AltAug => {
+        StepAction::Augment
+        | StepAction::Regal
+        | StepAction::Scour
+        | StepAction::AltAug
+        | StepAction::Exalt
+        | StepAction::Annul => {
             return estimates;
         }
     };
@@ -170,6 +175,7 @@ fn start_supports(start: StartRarity, action: StepAction) -> bool {
         StepAction::Chaos => start != StartRarity::Magic,
         StepAction::Augment | StepAction::Regal => start == StartRarity::Magic,
         StepAction::Scour => start != StartRarity::Normal,
+        StepAction::Exalt | StepAction::Annul => false,
     }
 }
 

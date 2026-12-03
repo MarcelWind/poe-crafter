@@ -16,6 +16,9 @@ pub const TARGET_REGAL: &str = "regal";
 pub const TARGET_ALCH: &str = "alch";
 pub const TARGET_SCOUR: &str = "scour";
 pub const TARGET_CHAOS: &str = "chaos";
+pub const TARGET_WISDOM_SCROLL: &str = "wisdom_scroll";
+pub const TARGET_EXALTED: &str = "exalted";
+pub const TARGET_ANNULMENT: &str = "annulment";
 
 pub const DEFAULT_GUARD_THRESHOLD: f32 = 0.90;
 pub const DEFAULT_GUARD_MARGIN: f32 = 0.05;
@@ -450,6 +453,9 @@ impl Calibration {
             TARGET_ALCH,
             TARGET_SCOUR,
             TARGET_CHAOS,
+            TARGET_WISDOM_SCROLL,
+            TARGET_EXALTED,
+            TARGET_ANNULMENT,
         ]
     }
 
@@ -465,6 +471,9 @@ impl Calibration {
             TARGET_ALCH,
             TARGET_SCOUR,
             TARGET_CHAOS,
+            TARGET_WISDOM_SCROLL,
+            TARGET_EXALTED,
+            TARGET_ANNULMENT,
         ]
     }
 
@@ -969,6 +978,9 @@ impl Calibration {
             TARGET_ALCH,
             TARGET_SCOUR,
             TARGET_CHAOS,
+            TARGET_WISDOM_SCROLL,
+            TARGET_EXALTED,
+            TARGET_ANNULMENT,
         ]
     }
 
@@ -1017,6 +1029,9 @@ fn default_display_name(key: &str) -> String {
         TARGET_ALCH => "Orb of Alchemy".to_string(),
         TARGET_SCOUR => "Orb of Scouring".to_string(),
         TARGET_CHAOS => "Chaos Orb".to_string(),
+        TARGET_WISDOM_SCROLL => "Scroll of Wisdom".to_string(),
+        TARGET_EXALTED => "Exalted Orb".to_string(),
+        TARGET_ANNULMENT => "Orb of Annulment".to_string(),
         other => other.to_string(),
     }
 }

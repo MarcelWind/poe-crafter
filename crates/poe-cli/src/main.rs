@@ -632,13 +632,16 @@ fn print_plan_summary(plan: &Plan, pool: &Pool) {
         plan.strategy.start
     );
     println!(
-        "Costs: alt {:.3}, aug {:.3}, regal {:.3}, alch {:.3}, scour {:.3}, transmute {:.3}",
+        "Costs: alt {:.3}, aug {:.3}, regal {:.3}, alch {:.3}, exalted {:.3}, scour {:.3}, transmute {:.3}, wisdom_scroll {:.3}, annulment {:.3}",
         plan.costs.alt,
         plan.costs.aug,
         plan.costs.regal,
         plan.costs.alch,
+        plan.costs.exalted,
         plan.costs.scour,
-        plan.costs.transmute
+        plan.costs.transmute,
+        plan.costs.wisdom_scroll,
+        plan.costs.annulment
     );
 }
 
@@ -1410,7 +1413,7 @@ fn craft_run(args: CraftRunArgs<'_>) -> Result<()> {
     let path = calibration_path(args.calibration);
     let calibration = Calibration::load(&path)
         .with_context(|| format!("loading calibration {}", path.display()))?;
-    let used_currencies = plan_currencies(&plan).unwrap_or_else(|| Currency::ALL.to_vec());
+    let used_currencies = plan_currencies(&plan).unwrap_or_else(|| Currency::LEGACY.to_vec());
     if !args.dry_run {
         let required = used_currencies
             .iter()

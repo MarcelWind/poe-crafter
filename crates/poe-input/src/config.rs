@@ -269,6 +269,9 @@ pub struct CostConfig {
     pub regal: f64,
     pub alch: f64,
     pub scour: f64,
+    pub wisdom_scroll: f64,
+    pub exalted: f64,
+    pub annulment: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
