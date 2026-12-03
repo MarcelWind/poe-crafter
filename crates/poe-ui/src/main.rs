@@ -2362,10 +2362,9 @@ fn currency_cost_mut(costs: &mut CostConfig, currency: Currency) -> Option<&mut 
         Currency::Regal => Some(&mut costs.regal),
         Currency::Alch => Some(&mut costs.alch),
         Currency::Scour => Some(&mut costs.scour),
-        Currency::WisdomScroll => Some(&mut costs.wisdom_scroll),
         Currency::Exalted => Some(&mut costs.exalted),
         Currency::Annulment => Some(&mut costs.annulment),
-        Currency::Chaos => None,
+        Currency::WisdomScroll | Currency::Chaos => None,
     }
 }
 

@@ -632,7 +632,7 @@ fn print_plan_summary(plan: &Plan, pool: &Pool) {
         plan.strategy.start
     );
     println!(
-        "Costs: alt {:.3}, aug {:.3}, regal {:.3}, alch {:.3}, exalted {:.3}, scour {:.3}, transmute {:.3}, wisdom_scroll {:.3}, annulment {:.3}",
+        "Costs: alt {:.3}, aug {:.3}, regal {:.3}, alch {:.3}, exalted {:.3}, scour {:.3}, transmute {:.3}, annulment {:.3}",
         plan.costs.alt,
         plan.costs.aug,
         plan.costs.regal,
@@ -640,7 +640,6 @@ fn print_plan_summary(plan: &Plan, pool: &Pool) {
         plan.costs.exalted,
         plan.costs.scour,
         plan.costs.transmute,
-        plan.costs.wisdom_scroll,
         plan.costs.annulment
     );
 }
