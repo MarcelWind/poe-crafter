@@ -8,7 +8,7 @@
 *.msgpack
 
 # Local calibration, hotkeys, delay profile, and craft session logs
-/calibration.toml
+!/calibration.toml
 /calibration-templates/
 /config.toml
 /delays.toml

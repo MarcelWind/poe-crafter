@@ -1,0 +1,177 @@
+schema = 2
+game_title = "Path of Exile"
+captured_width = 2560
+captured_height = 1440
+tabs = []
+
+[item]
+x = 0.17929688096046448
+y = 0.41805556416511536
+
+[currencies.alch]
+x = 0.22695311903953552
+y = 0.2527777850627899
+
+[currencies.alt]
+x = 0.07539062201976776
+y = 0.25555557012557983
+
+[currencies.aug]
+x = 0.10390625149011612
+y = 0.25486111640930176
+
+[currencies.chaos]
+x = 0.2554687559604645
+y = 0.24861110746860504
+
+[currencies.regal]
+x = 0.109375
+y = 0.3166666626930237
+
+[currencies.scour]
+x = 0.2421875
+y = 0.37986111640930176
+
+[currencies.transmute]
+x = 0.04062499850988388
+y = 0.2638888955116272
+
+[panel]
+tolerance = 16
+
+[panel.point]
+x = 0.12773437798023224
+y = 0.22083333134651184
+
+[panel.color]
+r = 48
+g = 60
+b = 57
+
+[guard]
+reference = 'calibration-templates\guard.png'
+threshold = 0.8999999761581421
+margin = 0.05000000074505806
+search_px = 4
+scales = [
+    0.9800000190734863,
+    1.0,
+    1.0199999809265137,
+]
+
+[guard.region]
+x = 0.024444444105029106
+y = 0.019382715225219727
+w = 0.2800000011920929
+h = 0.07506173104047775
+
+[strips.horizontal.region]
+x = 0.008888889104127884
+y = 0.08888889104127884
+w = 0.33666667342185974
+h = 0.037530865520238876
+
+[strips.vertical.region]
+x = 0.35333332419395447
+y = 0.09456790238618851
+w = 0.07666666805744171
+h = 0.3101234436035156
+
+[items.alch]
+display_name = "Orb of Alchemy"
+
+[items.alch.source]
+kind = "inventory"
+x = 0.22695311903953552
+y = 0.2527777850627899
+
+[items.alt]
+display_name = "Orb of Alteration"
+
+[items.alt.source]
+kind = "inventory"
+x = 0.07539062201976776
+y = 0.25555557012557983
+
+[items.aug]
+display_name = "Orb of Augmentation"
+
+[items.aug.source]
+kind = "inventory"
+x = 0.10390625149011612
+y = 0.25486111640930176
+
+[items.chaos]
+display_name = "Chaos Orb"
+
+[items.chaos.source]
+kind = "inventory"
+x = 0.2554687559604645
+y = 0.24861110746860504
+
+[items.regal]
+display_name = "Regal Orb"
+
+[items.regal.source]
+kind = "inventory"
+x = 0.109375
+y = 0.3166666626930237
+
+[items.scour]
+display_name = "Orb of Scouring"
+
+[items.scour.source]
+kind = "inventory"
+x = 0.2421875
+y = 0.37986111640930176
+
+[items.transmute]
+display_name = "Orb of Transmutation"
+
+[items.transmute.source]
+kind = "inventory"
+x = 0.04062499850988388
+y = 0.2638888955116272
+
+[currency_layout]
+image = 'calibration-templates\currency-layout.png'
+
+[currency_layout.positions.alch]
+x = 0.2283114492893219
+y = 0.25735294818878174
+
+[currency_layout.positions.alt]
+x = 0.07362216711044312
+y = 0.25882354378700256
+
+[currency_layout.positions.annulment]
+x = 0.15789473056793213
+y = 0.310776948928833
+
+[currency_layout.positions.aug]
+x = 0.10340192168951035
+y = 0.260294109582901
+
+[currency_layout.positions.chaos]
+x = 0.25999999046325684
+y = 0.25882354378700256
+
+[currency_layout.positions.exalted]
+x = 0.18890976905822754
+y = 0.3074352443218231
+
+[currency_layout.positions.regal]
+x = 0.10422913730144501
+y = 0.31029412150382996
+
+[currency_layout.positions.scour]
+x = 0.2390652447938919
+y = 0.3735294044017792
+
+[currency_layout.positions.transmute]
+x = 0.044669631868600845
+y = 0.2558823525905609
+
+[currency_layout.positions.wisdom_scroll]
+x = 0.07000000029802322
+y = 0.1899999976158142
