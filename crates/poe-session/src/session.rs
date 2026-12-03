@@ -12,8 +12,8 @@ use serde::Serialize;
 use thiserror::Error;
 
 use poe_craft::{
-    evaluate, next_action, step_action_is_primary, Goal, GoalEvaluation, NextAction, PlanFile,
-    StepRunner, StepTransition,
+    evaluate, next_action, step_action_is_primary, CompiledFlow, Goal, GoalEvaluation, NextAction,
+    PlanFile, StepRunner, StepTransition,
 };
 use poe_data::PobData;
 use poe_item::{parse_item, Influence, ParsedItem, Rarity, Resolver};
@@ -123,6 +123,8 @@ pub enum SessionError {
     Io(#[from] IoError),
     #[error("invalid session config: {0}")]
     InvalidConfig(String),
+    #[error("invalid plan: {0}")]
+    InvalidPlan(String),
     #[error("unsupported item: {0}")]
     UnsupportedItem(String),
     #[error("currency `{currency}` is not available")]
@@ -241,6 +243,7 @@ struct HeldCurrency {
 
 pub struct CraftSession<'a> {
     plan: PlanFile,
+    flow: Option<CompiledFlow>,
     runner: StepRunner,
     costs: poe_craft::Costs,
     resolver: Resolver<'a>,
@@ -264,9 +267,22 @@ impl<'a> CraftSession<'a> {
         config.validate()?;
         let resolver = Resolver::new(data);
         let costs = *plan.costs();
+        let (runner, flow) = match &plan {
+            PlanFile::Steps(build) => {
+                build
+                    .validate_shape()
+                    .map_err(|error| SessionError::InvalidPlan(error.to_string()))?;
+                let flow = build
+                    .compile()
+                    .map_err(|error| SessionError::InvalidPlan(error.to_string()))?;
+                (StepRunner::new(build.steps.len()), Some(flow))
+            }
+            PlanFile::Legacy(_) => (StepRunner::new(0), None),
+        };
         Ok(Self {
             plan,
-            runner: StepRunner::new(),
+            flow,
+            runner,
             costs,
             resolver,
             io,
@@ -301,21 +317,15 @@ impl<'a> CraftSession<'a> {
     }
 
     fn prepare_steps(&mut self, state: &poe_craft::ItemState) {
-        if let PlanFile::Steps(build) = &self.plan {
-            self.runner.observe(build, state);
+        if let (PlanFile::Steps(build), Some(flow)) = (&self.plan, &self.flow) {
+            self.runner.settle(build, flow, state);
         }
     }
 
     fn current_goal(&self) -> Option<&Goal> {
         match &self.plan {
             PlanFile::Legacy(plan) => Some(&plan.goal),
-            PlanFile::Steps(build) => {
-                if self.runner.finished {
-                    build.final_goal()
-                } else {
-                    self.runner.target_goal(build)
-                }
-            }
+            PlanFile::Steps(build) => self.runner.target_goal(build),
         }
     }
 
@@ -329,7 +339,10 @@ impl<'a> CraftSession<'a> {
     fn current_action(&mut self, state: &poe_craft::ItemState) -> NextAction {
         match &self.plan {
             PlanFile::Legacy(plan) => next_action(plan, state),
-            PlanFile::Steps(build) => self.runner.next_action(build, state),
+            PlanFile::Steps(build) => match &self.flow {
+                Some(flow) => self.runner.next_action(build, flow, state),
+                None => NextAction::Stop,
+            },
         }
     }
 
@@ -337,15 +350,19 @@ impl<'a> CraftSession<'a> {
         &mut self,
         state: &poe_craft::ItemState,
         action: NextAction,
+        applied: bool,
     ) -> Option<(bool, StepTransition)> {
         match &self.plan {
             PlanFile::Steps(build) => {
+                let flow = self.flow.as_ref()?;
                 let index = self.runner.current_step;
                 let primary = build
                     .steps
                     .get(index)
                     .is_some_and(|step| step_action_is_primary(step.action, action));
-                let transition = self.runner.after_action(build, state, primary);
+                let transition = self
+                    .runner
+                    .after_action(build, flow, state, primary, applied);
                 Some((primary, transition))
             }
             PlanFile::Legacy(_) => None,
@@ -355,6 +372,16 @@ impl<'a> CraftSession<'a> {
     fn step_has_goal(&self, index: usize) -> bool {
         match &self.plan {
             PlanFile::Steps(build) => build.steps.get(index).is_some(),
+            PlanFile::Legacy(_) => false,
+        }
+    }
+
+    fn current_step_automatic_success(&self) -> bool {
+        match &self.plan {
+            PlanFile::Steps(build) => build
+                .steps
+                .get(self.runner.current_step)
+                .is_some_and(|step| step.automatic_success),
             PlanFile::Legacy(_) => false,
         }
     }
@@ -424,12 +451,12 @@ impl<'a> CraftSession<'a> {
         }
         let mut snapshot = self.snapshot_from_text(text)?;
         self.prepare_steps(&snapshot.state);
-        snapshot.evaluation = self.current_evaluation(&snapshot.state);
         let action = if self.is_finished() {
             NextAction::Stop
         } else {
             self.current_action(&snapshot.state)
         };
+        snapshot.evaluation = self.current_evaluation(&snapshot.state);
         let (step_index, step_name, step_total) = match self.step_info() {
             Some((index, name, total)) => (Some(index), Some(name), Some(total)),
             None => (None, None, None),
@@ -580,7 +607,10 @@ impl<'a> CraftSession<'a> {
 
             steps += 1;
 
-            if self.config.hold_currency && currencies.len() == 1 {
+            if self.config.hold_currency
+                && currencies.len() == 1
+                && !self.current_step_automatic_success()
+            {
                 let currency = currencies[0];
                 if currency_actions >= self.config.max_currency_actions {
                     return Ok(self.report(
@@ -603,7 +633,11 @@ impl<'a> CraftSession<'a> {
                 if after.identity != current.identity {
                     return Err(SessionError::ItemChanged);
                 }
-                let transition = self.after_action(&after.state, action);
+                let after_fingerprint = fingerprint(&after.text);
+                let item_changed = after_fingerprint != before_fingerprint;
+                // The stack stays held in this path, so item growth is the
+                // available signal that the application actually went through.
+                let transition = self.after_action(&after.state, action, item_changed);
                 after.evaluation = self.current_evaluation(&after.state);
                 let (primary, accepted) = match transition {
                     Some((primary, transition)) => (
@@ -615,8 +649,6 @@ impl<'a> CraftSession<'a> {
                     ),
                     None => (true, false),
                 };
-                let after_fingerprint = fingerprint(&after.text);
-                let item_changed = after_fingerprint != before_fingerprint;
                 if let Some(held) = self.held.as_mut() {
                     held.last_item_changed = Some(item_changed);
                 }
@@ -756,9 +788,15 @@ impl<'a> CraftSession<'a> {
                 if after.identity != current.identity {
                     return Err(SessionError::ItemChanged);
                 }
+                let after_fingerprint = fingerprint(&after.text);
+                let item_changed = after_fingerprint != before_fingerprint;
+                let consumed = match (currency_before, currency_after) {
+                    (Some(before), Some(after_count)) => after_count < before,
+                    _ => false,
+                };
                 let is_last = last_currency == Some(currency);
                 let transition = if is_last {
-                    self.after_action(&after.state, action)
+                    self.after_action(&after.state, action, consumed || item_changed)
                 } else {
                     None
                 };
@@ -777,8 +815,6 @@ impl<'a> CraftSession<'a> {
                     (false, false)
                 };
                 after.evaluation = self.current_evaluation(&after.state);
-                let after_fingerprint = fingerprint(&after.text);
-                let item_changed = after_fingerprint != before_fingerprint;
                 let mut warning = None;
                 if let (Some(before), Some(after_count)) = (currency_before, currency_after) {
                     let exact = after_count.checked_add(1) == Some(before);
@@ -1353,6 +1389,78 @@ transmute = 0.01
         }
     }
 
+    fn check_plan() -> PlanFile {
+        PlanFile::from_toml(
+            r#"
+schema = 2
+name = "check session test"
+start = "normal"
+
+[base]
+item_class = "Ring"
+base_names = ["Test Ring"]
+item_level = 86
+
+[[steps]]
+name = "life"
+action = "alt"
+on_success = "cold"
+on_fail = "repeat"
+
+[steps.goal]
+min_prefixes = 1
+
+[[steps.goal.required]]
+slot = "prefix"
+group = "Life"
+
+[[steps]]
+name = "cold"
+action = "check"
+on_success = "halt"
+on_fail = "life"
+
+[steps.goal]
+
+[[steps.goal.required]]
+slot = "suffix"
+group = "ColdRes"
+
+[costs]
+alt = 0.1
+transmute = 0.01
+"#,
+        )
+        .unwrap()
+    }
+
+    fn automatic_plan() -> PlanFile {
+        PlanFile::from_toml(
+            r#"
+schema = 2
+name = "automatic success session test"
+start = "normal"
+
+[base]
+item_class = "Ring"
+base_names = ["Test Ring"]
+item_level = 86
+
+[[steps]]
+name = "apply"
+action = "alt"
+automatic_success = true
+on_success = "halt"
+on_fail = "restart"
+
+[costs]
+alt = 0.1
+transmute = 0.01
+"#,
+        )
+        .unwrap()
+    }
+
     fn item(rarity: &str, name: &str, mods: &[&str]) -> String {
         format!(
             "Item Class: Rings\nRarity: {rarity}\n{name}\n--------\nItem Level: 86\n--------\n{}\n",
@@ -1366,6 +1474,14 @@ transmute = 0.01
 
     fn with_life() -> String {
         item("Magic", "Hale Test", &["+80 to maximum Life"])
+    }
+
+    fn with_life_and_cold() -> String {
+        item(
+            "Magic",
+            "Hale Test of the Cloud",
+            &["+80 to maximum Life", "+40% to Cold Resistance"],
+        )
     }
 
     fn currencies(alt: u32) -> BTreeMap<Currency, u32> {
@@ -1396,6 +1512,36 @@ transmute = 0.01
         let data = data();
         let mut game = MockGame::new(no_life(), vec![with_life()], currencies(10));
         let report = CraftSession::new(step_plan(), &data, &mut game, config(), None)
+            .unwrap()
+            .run()
+            .unwrap();
+        assert!(report.success);
+        assert_eq!(report.stop_reason, StopReason::GoalReached);
+        assert_eq!(report.currency_used.get("alt"), Some(&1));
+    }
+
+    #[test]
+    fn check_step_rerolls_until_both_conditions_hold() {
+        let data = data();
+        let mut game = MockGame::new(
+            no_life(),
+            vec![with_life(), with_life_and_cold()],
+            currencies(10),
+        );
+        let report = CraftSession::new(check_plan(), &data, &mut game, config(), None)
+            .unwrap()
+            .run()
+            .unwrap();
+        assert!(report.success);
+        assert_eq!(report.currency_used.get("alt"), Some(&2));
+        assert_eq!(game.applied, vec![Currency::Alt, Currency::Alt]);
+    }
+
+    #[test]
+    fn automatic_success_step_finishes_after_application() {
+        let data = data();
+        let mut game = MockGame::new(no_life(), vec![with_life()], currencies(10));
+        let report = CraftSession::new(automatic_plan(), &data, &mut game, config(), None)
             .unwrap()
             .run()
             .unwrap();
@@ -1651,6 +1797,18 @@ scour = 0.05
         assert_eq!(preview.currencies, vec![Currency::Alt]);
         assert!(game.applied.is_empty());
         assert_eq!(game.current, no_life());
+    }
+
+    #[test]
+    fn preview_through_check_routes_back_to_reroll() {
+        let data = data();
+        let mut game = MockGame::new(with_life(), Vec::new(), currencies(10));
+        let preview = CraftSession::new(check_plan(), &data, &mut game, config(), None)
+            .unwrap()
+            .preview()
+            .unwrap();
+        assert_eq!(preview.next_action, NextAction::Alt);
+        assert_eq!(preview.step_index, Some(0));
     }
 
     #[test]

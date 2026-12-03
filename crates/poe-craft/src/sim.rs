@@ -8,7 +8,7 @@ use thiserror::Error;
 
 use poe_data::PobData;
 
-use crate::build::{BuildError, BuildPlan, OnFail, StepAction};
+use crate::build::{BuildError, BuildPlan, CompiledFlow, Route, StepAction};
 use crate::conflict::UsedMods;
 use crate::eval::evaluate;
 use crate::eval::GoalEvaluation;
@@ -309,156 +309,232 @@ pub enum StepTransition {
 #[derive(Debug, Clone, Default)]
 pub struct StepRunner {
     pub current_step: usize,
-    pub attempts_in_step: u32,
     pub pending_reset: bool,
     pub finished: bool,
     pub failed: Option<String>,
+    /// Set when routing backward (or via repeat/restart) so a step whose goal is
+    /// already satisfied still applies its action instead of being skipped.
+    pub reapply: bool,
+    pub step_evaluations: Vec<u64>,
+    pub step_accepts: Vec<u64>,
 }
 
 impl StepRunner {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(step_count: usize) -> Self {
+        Self {
+            step_evaluations: vec![0; step_count],
+            step_accepts: vec![0; step_count],
+            ..Self::default()
+        }
+    }
+
+    fn ensure_counters(&mut self, step_count: usize) {
+        if self.step_evaluations.len() < step_count {
+            self.step_evaluations.resize(step_count, 0);
+        }
+        if self.step_accepts.len() < step_count {
+            self.step_accepts.resize(step_count, 0);
+        }
+    }
+
+    fn record_evaluation(&mut self, index: usize) {
+        if let Some(value) = self.step_evaluations.get_mut(index) {
+            *value += 1;
+        }
+    }
+
+    fn record_accept(&mut self, index: usize) {
+        if let Some(value) = self.step_accepts.get_mut(index) {
+            *value += 1;
+        }
     }
 
     pub fn target_goal<'a>(&self, plan: &'a BuildPlan) -> Option<&'a Goal> {
         plan.steps.get(self.current_step).map(|step| &step.goal)
     }
 
-    pub fn observe(&mut self, plan: &BuildPlan, state: &ItemState) {
-        while !self.finished && self.failed.is_none() {
-            if self.pending_reset && state.rarity == CraftRarity::Normal {
+    fn route(&mut self, route: Route) -> bool {
+        match route {
+            Route::Step(index) => {
+                self.reapply = index <= self.current_step;
+                self.current_step = index;
+                self.pending_reset = false;
+                true
+            }
+            Route::Repeat => {
+                self.reapply = true;
+                self.pending_reset = false;
+                true
+            }
+            Route::Restart => {
+                self.reapply = true;
+                self.current_step = 0;
+                self.pending_reset = true;
+                true
+            }
+            Route::Halt => {
+                self.reapply = false;
+                self.finished = true;
+                false
+            }
+        }
+    }
+
+    fn can_start_first(&self, plan: &BuildPlan, state: &ItemState) -> bool {
+        if state.rarity == CraftRarity::Normal {
+            return true;
+        }
+        // Reuse a non-normal item only when step 0 still has work to do.
+        // Otherwise restarting would immediately route past it and could
+        // revisit an inapplicable later step forever.
+        plan.steps.first().is_some_and(|step| {
+            step.action.input_allowed(state.rarity) && !evaluate(&step.goal, state).satisfied
+        })
+    }
+
+    /// Advance through already-satisfied currency goals and check steps without
+    /// applying currency. Stops when a currency action is needed or a terminal
+    /// is reached.
+    pub fn settle(&mut self, plan: &BuildPlan, flow: &CompiledFlow, state: &ItemState) {
+        self.ensure_counters(plan.steps.len());
+        let guard = plan.steps.len().saturating_add(4);
+        for _ in 0..guard {
+            if self.finished || self.failed.is_some() {
+                return;
+            }
+            if self.pending_reset {
+                if !self.can_start_first(plan, state) {
+                    return;
+                }
                 self.pending_reset = false;
                 self.current_step = 0;
-                self.attempts_in_step = 0;
             }
             let Some(step) = plan.steps.get(self.current_step) else {
                 self.finished = true;
                 return;
             };
-            if evaluate(&step.goal, state).satisfied {
-                self.advance();
-            } else {
+            if step.action == StepAction::Check {
+                self.reapply = false;
+                let accepted = evaluate(&step.goal, state).satisfied;
+                self.record_evaluation(self.current_step);
+                let route = if accepted {
+                    self.record_accept(self.current_step);
+                    flow.steps[self.current_step].on_success
+                } else {
+                    flow.steps[self.current_step].on_fail
+                };
+                if !self.route(route) {
+                    return;
+                }
+                continue;
+            }
+            if step.automatic_success {
                 return;
             }
-        }
-    }
-
-    fn advance(&mut self) {
-        self.current_step += 1;
-        self.attempts_in_step = 0;
-    }
-
-    fn apply_on_fail(&mut self, plan: &BuildPlan, state: &ItemState, on_fail: OnFail) {
-        match on_fail {
-            OnFail::Restart => {
-                self.current_step = 0;
-                self.attempts_in_step = 0;
-                if state.rarity != CraftRarity::Normal {
-                    self.pending_reset = true;
+            if self.reapply {
+                return;
+            }
+            if evaluate(&step.goal, state).satisfied {
+                let route = flow.steps[self.current_step].on_success;
+                if !self.route(route) {
+                    return;
                 }
+                continue;
             }
-            OnFail::Continue => {
-                self.advance();
-                if self.current_step >= plan.steps.len() {
-                    let name = plan
-                        .steps
-                        .get(self.current_step.saturating_sub(1))
-                        .map(|step| step.name.as_str())
-                        .unwrap_or("final step");
-                    self.failed = Some(format!(
-                        "final step `{name}` did not meet its goal after on_fail=continue"
-                    ));
-                }
-            }
-            OnFail::Abort => {
-                let name = plan
-                    .steps
-                    .get(self.current_step)
-                    .map(|step| step.name.as_str())
-                    .unwrap_or("step");
-                self.failed = Some(format!("step `{name}` failed"));
-            }
+            return;
         }
+        self.failed = Some("step routing did not settle".to_string());
     }
 
     /// Advance/fail after a currency action has been applied.
     pub fn after_action(
         &mut self,
         plan: &BuildPlan,
+        flow: &CompiledFlow,
         state: &ItemState,
         primary: bool,
+        applied: bool,
     ) -> StepTransition {
-        if primary {
-            self.attempts_in_step = self.attempts_in_step.saturating_add(1);
-        }
+        self.ensure_counters(plan.steps.len());
         if self.failed.is_some() {
             return StepTransition::Failed;
+        }
+        if self.finished {
+            return StepTransition::Finished;
         }
         if self.pending_reset && state.rarity == CraftRarity::Normal {
             self.pending_reset = false;
             self.current_step = 0;
-            self.attempts_in_step = 0;
         }
+        self.reapply = false;
         let Some(step) = plan.steps.get(self.current_step) else {
             self.finished = true;
             return StepTransition::Finished;
         };
-        let accepted = evaluate(&step.goal, state).satisfied;
-        if accepted {
-            self.advance();
-            if self.current_step >= plan.steps.len() {
-                self.finished = true;
-                StepTransition::Finished
-            } else {
-                StepTransition::Advanced
+        if primary {
+            self.record_evaluation(self.current_step);
+        }
+        let accepted = if step.automatic_success {
+            if !primary {
+                // A reset/setup action is not this step's application.
+                return StepTransition::Stayed;
             }
-        } else if !step.action.is_loop()
-            || step
-                .max_attempts
-                .is_some_and(|limit| self.attempts_in_step >= limit)
-        {
-            let on_fail = step.on_fail;
-            self.apply_on_fail(plan, state, on_fail);
-            if self.failed.is_some() {
-                StepTransition::Failed
+            if !applied {
+                self.failed = Some(format!(
+                    "auto-accept step `{}` could not apply its currency",
+                    step.name
+                ));
+                return StepTransition::Failed;
+            }
+            true
+        } else {
+            evaluate(&step.goal, state).satisfied
+        };
+        let route = if accepted {
+            self.record_accept(self.current_step);
+            flow.steps[self.current_step].on_success
+        } else {
+            flow.steps[self.current_step].on_fail
+        };
+        if self.route(route) {
+            if accepted {
+                StepTransition::Advanced
             } else {
                 StepTransition::Stayed
             }
         } else {
-            StepTransition::Stayed
+            StepTransition::Finished
         }
     }
 
     /// Return the next currency action for the current item state.
-    pub fn next_action(&mut self, plan: &BuildPlan, state: &ItemState) -> NextAction {
+    pub fn next_action(
+        &mut self,
+        plan: &BuildPlan,
+        flow: &CompiledFlow,
+        state: &ItemState,
+    ) -> NextAction {
+        self.settle(plan, flow, state);
         let guard = plan.steps.len().saturating_add(4);
         for _ in 0..guard {
-            self.observe(plan, state);
             if self.finished || self.failed.is_some() {
                 return NextAction::Stop;
             }
             if self.pending_reset {
-                let can_start = state.rarity == CraftRarity::Normal
-                    || plan
-                        .steps
-                        .first()
-                        .is_some_and(|step| step.action.input_allowed(state.rarity));
-                if can_start {
-                    self.pending_reset = false;
-                    self.current_step = 0;
-                    self.attempts_in_step = 0;
-                } else {
+                if !self.can_start_first(plan, state) {
                     return NextAction::Scour;
                 }
+                self.pending_reset = false;
+                self.current_step = 0;
             }
             let Some(step) = plan.steps.get(self.current_step) else {
                 self.finished = true;
                 return NextAction::Stop;
             };
             let action = step.action;
-            let on_fail = step.on_fail;
             let augment = step.augment;
             let decision = match action {
+                StepAction::Check => None,
                 StepAction::Transmute => {
                     (state.rarity == CraftRarity::Normal).then_some(NextAction::Transmute)
                 }
@@ -520,13 +596,23 @@ impl StepRunner {
                 },
             };
             if let Some(next) = decision {
+                self.reapply = false;
                 return next;
             }
-            self.apply_on_fail(plan, state, on_fail);
-            if self.failed.is_some() {
+            if step.automatic_success {
+                self.failed = Some(format!(
+                    "auto-accept step `{}` cannot apply its currency",
+                    step.name
+                ));
                 return NextAction::Stop;
             }
+            let route = flow.steps[self.current_step].on_fail;
+            if !self.route(route) {
+                return NextAction::Stop;
+            }
+            self.settle(plan, flow, state);
         }
+        self.failed = Some("step routing did not settle".to_string());
         NextAction::Stop
     }
 }
@@ -541,16 +627,35 @@ pub struct BuildRunOutcome {
     pub step_accepts: Vec<u64>,
 }
 
+fn build_outcome(
+    runner: &StepRunner,
+    success: bool,
+    cancelled: bool,
+    attempts: u32,
+    currency: CurrencyCounts,
+) -> BuildRunOutcome {
+    BuildRunOutcome {
+        success,
+        cancelled,
+        attempts,
+        currency,
+        step_actions: runner.step_evaluations.clone(),
+        step_accepts: runner.step_accepts.clone(),
+    }
+}
+
 pub struct BuildSimulator {
     pub plan: BuildPlan,
     pub pool: Pool,
+    pub flow: CompiledFlow,
 }
 
 impl BuildSimulator {
     pub fn new(data: &PobData, plan: BuildPlan) -> Result<Self, SimError> {
         plan.validate_shape()?;
         let pool = plan.validate_pool(data)?;
-        Ok(Self { plan, pool })
+        let flow = plan.compile()?;
+        Ok(Self { plan, pool, flow })
     }
 
     pub fn roller(&self) -> PoolRoller<'_> {
@@ -587,76 +692,32 @@ impl BuildSimulator {
         cancel: Option<&AtomicBool>,
     ) -> BuildRunOutcome {
         let mut state = self.initial_state(rng);
-        let mut runner = StepRunner::new();
+        let mut runner = StepRunner::new(self.plan.steps.len());
         let mut currency = CurrencyCounts::default();
         let mut attempts = 0u32;
         let mut actions = 0u32;
-        let mut step_actions = vec![0u64; self.plan.steps.len()];
-        let mut step_accepts = vec![0u64; self.plan.steps.len()];
 
         loop {
-            runner.observe(&self.plan, &state);
+            runner.settle(&self.plan, &self.flow, &state);
             if runner.finished {
-                return BuildRunOutcome {
-                    success: true,
-                    cancelled: false,
-                    attempts,
-                    currency,
-                    step_actions,
-                    step_accepts,
-                };
+                return build_outcome(&runner, true, false, attempts, currency);
             }
             if runner.failed.is_some() {
-                return BuildRunOutcome {
-                    success: false,
-                    cancelled: false,
-                    attempts,
-                    currency,
-                    step_actions,
-                    step_accepts,
-                };
+                return build_outcome(&runner, false, false, attempts, currency);
             }
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                return BuildRunOutcome {
-                    success: false,
-                    cancelled: true,
-                    attempts,
-                    currency,
-                    step_actions,
-                    step_accepts,
-                };
+                return build_outcome(&runner, false, true, attempts, currency);
             }
             if max_attempts.is_some_and(|limit| attempts >= limit) {
-                return BuildRunOutcome {
-                    success: false,
-                    cancelled: false,
-                    attempts,
-                    currency,
-                    step_actions,
-                    step_accepts,
-                };
+                return build_outcome(&runner, false, false, attempts, currency);
             }
             if actions >= max_actions {
-                return BuildRunOutcome {
-                    success: false,
-                    cancelled: false,
-                    attempts,
-                    currency,
-                    step_actions,
-                    step_accepts,
-                };
+                return build_outcome(&runner, false, false, attempts, currency);
             }
-            let action = runner.next_action(&self.plan, &state);
+            let action = runner.next_action(&self.plan, &self.flow, &state);
             if action == NextAction::Stop {
                 let success = runner.finished && runner.failed.is_none();
-                return BuildRunOutcome {
-                    success,
-                    cancelled: false,
-                    attempts,
-                    currency,
-                    step_actions,
-                    step_accepts,
-                };
+                return build_outcome(&runner, success, false, attempts, currency);
             }
             let step_index = runner.current_step;
             let primary = step_action_is_primary(
@@ -667,32 +728,14 @@ impl BuildSimulator {
                     .unwrap_or(StepAction::Alt),
                 action,
             );
-            self.apply_action(rng, &mut state, action, &mut currency);
+            let applied = self.apply_action(rng, &mut state, action, &mut currency);
             actions += 1;
             if primary {
                 attempts += 1;
-                if let Some(value) = step_actions.get_mut(step_index) {
-                    *value += 1;
-                }
             }
-            let transition = runner.after_action(&self.plan, &state, primary);
-            if matches!(
-                transition,
-                StepTransition::Advanced | StepTransition::Finished
-            ) {
-                if let Some(value) = step_accepts.get_mut(step_index) {
-                    *value += 1;
-                }
-            }
+            let transition = runner.after_action(&self.plan, &self.flow, &state, primary, applied);
             if transition == StepTransition::Failed {
-                return BuildRunOutcome {
-                    success: false,
-                    cancelled: false,
-                    attempts,
-                    currency,
-                    step_actions,
-                    step_accepts,
-                };
+                return build_outcome(&runner, false, false, attempts, currency);
             }
         }
     }
@@ -703,33 +746,45 @@ impl BuildSimulator {
         state: &mut ItemState,
         action: NextAction,
         currency: &mut CurrencyCounts,
-    ) {
+    ) -> bool {
         match action {
-            NextAction::Stop | NextAction::Identify => {}
+            NextAction::Stop | NextAction::Identify => false,
             NextAction::Transmute => {
                 let count = weighted_count(rng, &self.plan.options.magic_mod_weights, 1);
                 if let Some(next) = self.roller().roll_magic_count(rng, count) {
                     *state = next;
+                    currency.transmute += 1;
+                    true
+                } else {
+                    false
                 }
-                currency.transmute += 1;
             }
             NextAction::Alt => {
                 let count = weighted_count(rng, &self.plan.options.magic_mod_weights, 1);
                 if let Some(next) = self.roller().roll_magic_count(rng, count) {
                     *state = next;
+                    currency.alt += 1;
+                    true
+                } else {
+                    false
                 }
-                currency.alt += 1;
             }
             NextAction::Augment => {
                 if let Some(rolled) = self.roller().add_mod(rng, state) {
                     state.mods.push(rolled);
                     currency.aug += 1;
+                    true
+                } else {
+                    false
                 }
             }
             NextAction::Regal => {
                 if let Some(rolled) = self.roller().regal(rng, state) {
                     state.mods.push(rolled);
                     currency.regal += 1;
+                    true
+                } else {
+                    false
                 }
             }
             NextAction::Exalt => {
@@ -737,7 +792,12 @@ impl BuildSimulator {
                     if let Some(rolled) = self.roller().add_mod(rng, state) {
                         state.mods.push(rolled);
                         currency.exalted += 1;
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
                 }
             }
             NextAction::Annul => {
@@ -745,23 +805,30 @@ impl BuildSimulator {
                     && self.roller().annul(rng, state).is_some()
                 {
                     currency.annulment += 1;
+                    true
+                } else {
+                    false
                 }
             }
             NextAction::Alch => {
                 let count = weighted_count(rng, &self.plan.options.rare_mod_weights, 4);
                 *state = self.roller().roll_rare_count(rng, count);
                 currency.alch += 1;
+                true
             }
             NextAction::Chaos => {
                 let count = weighted_count(rng, &self.plan.options.rare_mod_weights, 4);
                 *state = self.roller().roll_rare_count(rng, count);
                 currency.chaos += 1;
+                true
             }
             NextAction::Scour => {
-                if state.rarity != CraftRarity::Normal {
+                let applied = state.rarity != CraftRarity::Normal;
+                if applied {
                     currency.scour += 1;
                 }
                 *state = ItemState::new(CraftRarity::Normal, Some(self.pool.item_level));
+                applied
             }
             NextAction::ScourAlch => {
                 if state.rarity != CraftRarity::Normal {
@@ -770,6 +837,7 @@ impl BuildSimulator {
                 let count = weighted_count(rng, &self.plan.options.rare_mod_weights, 4);
                 *state = self.roller().roll_rare_count(rng, count);
                 currency.alch += 1;
+                true
             }
             NextAction::ScourTransmute => {
                 if state.rarity != CraftRarity::Normal {
@@ -778,14 +846,20 @@ impl BuildSimulator {
                 let count = weighted_count(rng, &self.plan.options.magic_mod_weights, 1);
                 if let Some(next) = self.roller().roll_magic_count(rng, count) {
                     *state = next;
+                    currency.transmute += 1;
+                    true
+                } else {
+                    false
                 }
-                currency.transmute += 1;
             }
         }
     }
 }
 
 pub fn step_action_is_primary(step: StepAction, action: NextAction) -> bool {
+    if step == StepAction::Check {
+        return false;
+    }
     if step == StepAction::Scour {
         return action == NextAction::Scour;
     }
@@ -1543,6 +1617,7 @@ fn percentile_success(values: &[u32], percentile: f64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build::StepTarget;
     use crate::plan::{BaseSpec, Goal, Requirement, Strategy};
     use crate::state::StateMod;
     use poe_data::{BaseItem, DataVersion, Mod, ModDomain, ModType, PobData};
@@ -1756,8 +1831,10 @@ mod tests {
                 name: "life".to_string(),
                 action: StepAction::Alt,
                 goal: legacy.goal,
-                on_fail: OnFail::Restart,
-                max_attempts: Some(1000),
+                automatic_success: false,
+                on_success: StepTarget::Next,
+                on_fail: StepTarget::Restart,
+                max_attempts: None,
                 augment: AugmentMode::Never,
             }],
             costs: Costs::default(),
@@ -1771,19 +1848,19 @@ mod tests {
         let mut state = ItemState::new(CraftRarity::Rare, Some(86));
         let mut currency = CurrencyCounts::default();
 
-        simulator.apply_action(&mut rng, &mut state, NextAction::Exalt, &mut currency);
+        assert!(simulator.apply_action(&mut rng, &mut state, NextAction::Exalt, &mut currency));
         assert_eq!(state.mods.len(), 1);
         assert_eq!(currency.exalted, 1);
 
-        simulator.apply_action(&mut rng, &mut state, NextAction::Annul, &mut currency);
+        assert!(simulator.apply_action(&mut rng, &mut state, NextAction::Annul, &mut currency));
         assert!(state.mods.is_empty());
         assert_eq!(currency.annulment, 1);
 
-        simulator.apply_action(&mut rng, &mut state, NextAction::Annul, &mut currency);
+        assert!(!simulator.apply_action(&mut rng, &mut state, NextAction::Annul, &mut currency));
         assert_eq!(currency.annulment, 1);
 
         let mut magic = ItemState::new(CraftRarity::Magic, Some(86));
-        simulator.apply_action(&mut rng, &mut magic, NextAction::Exalt, &mut currency);
+        assert!(!simulator.apply_action(&mut rng, &mut magic, NextAction::Exalt, &mut currency));
         assert!(magic.mods.is_empty());
         assert_eq!(currency.exalted, 1);
     }
@@ -1802,9 +1879,10 @@ mod tests {
             }],
             ..Goal::default()
         };
-        let mut runner = StepRunner::new();
+        let flow = build.compile().unwrap();
+        let mut runner = StepRunner::new(build.steps.len());
         let rare = ItemState::new(CraftRarity::Rare, Some(86));
-        assert_eq!(runner.next_action(&build, &rare), NextAction::Exalt);
+        assert_eq!(runner.next_action(&build, &flow, &rare), NextAction::Exalt);
 
         build.steps[0].action = StepAction::Annul;
         let mut magic = ItemState::new(CraftRarity::Magic, Some(86));
@@ -1817,31 +1895,30 @@ mod tests {
             values: vec![40.0],
             percentiles: vec![0.5],
         });
-        assert_eq!(runner.next_action(&build, &magic), NextAction::Annul);
+        assert_eq!(runner.next_action(&build, &flow, &magic), NextAction::Annul);
     }
 
     #[test]
-    fn continue_past_final_step_fails_instead_of_succeeding() {
+    fn last_step_on_fail_next_is_rejected() {
         let mut build = build_plan();
         build.steps[0].action = StepAction::Regal;
-        build.steps[0].on_fail = OnFail::Continue;
-        let mut runner = StepRunner::new();
-        let magic = ItemState::new(CraftRarity::Magic, Some(86));
-        let transition = runner.after_action(&build, &magic, true);
-        assert_eq!(transition, StepTransition::Failed);
-        assert!(!runner.finished);
-        assert!(runner.failed.is_some());
+        build.steps[0].on_fail = StepTarget::Next;
+        assert!(build.compile().is_err());
     }
 
     #[test]
     fn step_runner_advances_on_accept() {
         let build = build_plan();
-        let mut runner = StepRunner::new();
+        let flow = build.compile().unwrap();
+        let mut runner = StepRunner::new(build.steps.len());
         let normal = ItemState::new(CraftRarity::Normal, Some(86));
-        assert_eq!(runner.next_action(&build, &normal), NextAction::Transmute);
+        assert_eq!(
+            runner.next_action(&build, &flow, &normal),
+            NextAction::Transmute
+        );
 
         let mut magic = ItemState::new(CraftRarity::Magic, Some(86));
-        assert_eq!(runner.next_action(&build, &magic), NextAction::Alt);
+        assert_eq!(runner.next_action(&build, &flow, &magic), NextAction::Alt);
         magic.mods.push(StateMod {
             slot: crate::plan::Slot::Prefix,
             group: "Life".to_string(),
@@ -1851,31 +1928,125 @@ mod tests {
             values: vec![85.0],
             percentiles: vec![0.5],
         });
-        runner.after_action(&build, &magic, true);
+        runner.after_action(&build, &flow, &magic, true, true);
         assert!(runner.finished);
     }
 
     #[test]
-    fn alt_restart_reuses_magic_item_without_scour() {
+    fn automatic_success_accepts_an_applied_action_without_checking_the_goal() {
         let mut build = build_plan();
-        build.steps[0].max_attempts = Some(1);
-        let mut runner = StepRunner::new();
+        build.steps[0].automatic_success = true;
+        build.steps[0].on_success = StepTarget::Halt;
+        build.validate_shape().unwrap();
+        let flow = build.compile().unwrap();
         let magic = ItemState::new(CraftRarity::Magic, Some(86));
-        let transition = runner.after_action(&build, &magic, true);
+
+        let mut runner = StepRunner::new(build.steps.len());
+        let transition = runner.after_action(&build, &flow, &magic, true, true);
+        assert_eq!(transition, StepTransition::Finished);
+        assert!(runner.finished);
+
+        let mut runner = StepRunner::new(build.steps.len());
+        let transition = runner.after_action(&build, &flow, &magic, true, false);
+        assert_eq!(transition, StepTransition::Failed);
+        assert!(runner.failed.is_some());
+
+        // A reset scour is not this step's application, even if it succeeded.
+        let mut runner = StepRunner::new(build.steps.len());
+        let transition = runner.after_action(&build, &flow, &magic, false, true);
         assert_eq!(transition, StepTransition::Stayed);
-        assert_eq!(runner.next_action(&build, &magic), NextAction::Alt);
+        assert!(!runner.finished);
+    }
+
+    #[test]
+    fn auto_accept_step_fails_when_the_action_is_inapplicable() {
+        let mut build = build_plan();
+        build.start = crate::plan::StartRarity::Rare;
+        build.steps[0].action = StepAction::Regal;
+        build.steps[0].automatic_success = true;
+        build.steps[0].on_success = StepTarget::Halt;
+        let flow = build.compile().unwrap();
+        let mut runner = StepRunner::new(build.steps.len());
+        let rare = ItemState::new(CraftRarity::Rare, Some(86));
+        assert_eq!(runner.next_action(&build, &flow, &rare), NextAction::Stop);
+        assert!(runner.failed.is_some());
+    }
+
+    #[test]
+    fn alt_restart_reuses_magic_item_without_scour() {
+        let build = build_plan();
+        let flow = build.compile().unwrap();
+        let mut runner = StepRunner::new(build.steps.len());
+        let magic = ItemState::new(CraftRarity::Magic, Some(86));
+        let transition = runner.after_action(&build, &flow, &magic, true, true);
+        assert_eq!(transition, StepTransition::Stayed);
+        assert_eq!(runner.next_action(&build, &flow, &magic), NextAction::Alt);
     }
 
     #[test]
     fn rare_starting_step_reuses_rare_item_without_scour() {
         let mut build = build_plan();
         build.steps[0].action = StepAction::Chaos;
-        build.steps[0].max_attempts = Some(1);
-        let mut runner = StepRunner::new();
+        let flow = build.compile().unwrap();
+        let mut runner = StepRunner::new(build.steps.len());
         let rare = ItemState::new(CraftRarity::Rare, Some(86));
-        let transition = runner.after_action(&build, &rare, true);
+        let transition = runner.after_action(&build, &flow, &rare, true, true);
         assert_eq!(transition, StepTransition::Stayed);
-        assert_eq!(runner.next_action(&build, &rare), NextAction::Chaos);
+        assert_eq!(runner.next_action(&build, &flow, &rare), NextAction::Chaos);
+    }
+
+    #[test]
+    fn check_step_can_send_the_flow_back_to_reroll() {
+        let mut build = build_plan();
+        build.steps[0].name = "roll".to_string();
+        build.steps[0].on_success = StepTarget::Step("check".to_string());
+        build.steps[0].on_fail = StepTarget::Repeat;
+        let mut check = build.steps[0].clone();
+        check.name = "check".to_string();
+        check.action = StepAction::Check;
+        check.goal = Goal {
+            required: vec![Requirement {
+                slot: crate::plan::Slot::Suffix,
+                group: Some("ColdRes".to_string()),
+                ..Requirement::default()
+            }],
+            ..Goal::default()
+        };
+        check.on_success = StepTarget::Halt;
+        check.on_fail = StepTarget::Step("roll".to_string());
+        build.steps.push(check);
+
+        build.validate_shape().unwrap();
+        let flow = build.compile().unwrap();
+        let mut runner = StepRunner::new(build.steps.len());
+
+        let mut magic = ItemState::new(CraftRarity::Magic, Some(86));
+        magic.mods.push(StateMod {
+            slot: crate::plan::Slot::Prefix,
+            group: "Life".to_string(),
+            exclusive_groups: vec![],
+            affix: "Hale".to_string(),
+            tier: Some(1),
+            values: vec![85.0],
+            percentiles: vec![0.5],
+        });
+        runner.settle(&build, &flow, &magic);
+        assert_eq!(runner.current_step, 0);
+        assert!(runner.reapply);
+        assert_eq!(runner.next_action(&build, &flow, &magic), NextAction::Alt);
+
+        magic.mods.push(StateMod {
+            slot: crate::plan::Slot::Suffix,
+            group: "ColdRes".to_string(),
+            exclusive_groups: vec![],
+            affix: "of Haast".to_string(),
+            tier: Some(1),
+            values: vec![40.0],
+            percentiles: vec![0.5],
+        });
+        runner.settle(&build, &flow, &magic);
+        assert!(runner.finished);
+        assert_eq!(runner.step_accepts[1], 1);
     }
 
     #[test]

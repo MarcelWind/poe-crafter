@@ -1,9 +1,10 @@
 //! Executable step-based build plans (schema 2).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use poe_data::PobData;
@@ -88,9 +89,17 @@ pub struct PlanStep {
     pub action: StepAction,
     #[serde(default)]
     pub goal: Goal,
-    #[serde(default)]
-    pub on_fail: OnFail,
-    #[serde(default)]
+    /// Accept the step when the currency application succeeds, without
+    /// evaluating the goal. The stored goal is preserved and ignored.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub automatic_success: bool,
+    #[serde(default = "target_next")]
+    pub on_success: StepTarget,
+    #[serde(default = "target_restart")]
+    pub on_fail: StepTarget,
+    /// Deprecated and ignored. Kept so old plans still deserialize; the presence
+    /// of a value marks a legacy loop step during migration.
+    #[serde(default, skip_serializing)]
     pub max_attempts: Option<u32>,
     #[serde(default)]
     pub augment: AugmentMode,
@@ -110,9 +119,11 @@ pub enum StepAction {
     ScourAlch,
     Chaos,
     Annul,
+    Check,
 }
 
 impl StepAction {
+    /// Metadata only: the routed execution model applies one action per step.
     pub fn is_loop(self) -> bool {
         matches!(
             self,
@@ -131,7 +142,7 @@ impl StepAction {
             | StepAction::Chaos
             | StepAction::Exalt => CraftRarity::Rare,
             StepAction::Scour => CraftRarity::Normal,
-            StepAction::Annul => input,
+            StepAction::Annul | StepAction::Check => input,
         }
     }
 
@@ -150,9 +161,11 @@ impl StepAction {
                         | CraftRarity::Other
                 )
             }
-            StepAction::Alt | StepAction::AltAug | StepAction::ScourAlch | StepAction::Chaos => {
-                true
-            }
+            StepAction::Alt
+            | StepAction::AltAug
+            | StepAction::ScourAlch
+            | StepAction::Chaos
+            | StepAction::Check => true,
         }
     }
 
@@ -173,28 +186,143 @@ impl StepAction {
             StepAction::ScourAlch => "scour + alchemy",
             StepAction::Chaos => "chaos",
             StepAction::Annul => "annul",
+            StepAction::Check => "condition check",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OnFail {
-    #[default]
+/// A routed outcome of a step.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum StepTarget {
+    Next,
+    Repeat,
     Restart,
-    Continue,
-    Abort,
+    Halt,
+    Step(String),
+}
+
+impl StepTarget {
+    pub fn is_restart(&self) -> bool {
+        matches!(self, StepTarget::Restart)
+    }
+}
+
+impl fmt::Display for StepTarget {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StepTarget::Next => formatter.write_str("next"),
+            StepTarget::Repeat => formatter.write_str("repeat"),
+            StepTarget::Restart => formatter.write_str("restart"),
+            StepTarget::Halt => formatter.write_str("halt"),
+            StepTarget::Step(name) => formatter.write_str(name),
+        }
+    }
+}
+
+impl std::str::FromStr for StepTarget {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "next" | "continue" => Ok(StepTarget::Next),
+            "repeat" => Ok(StepTarget::Repeat),
+            "restart" => Ok(StepTarget::Restart),
+            "halt" => Ok(StepTarget::Halt),
+            "success" => Err("`success` was renamed to `halt`".to_string()),
+            "abort" => Err(
+                "`abort` was removed; use `repeat`, `restart`, `halt`, or a step name".to_string(),
+            ),
+            "" => Err("target must not be empty".to_string()),
+            other => Ok(StepTarget::Step(other.to_string())),
+        }
+    }
+}
+
+impl Serialize for StepTarget {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for StepTarget {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        value.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+fn target_next() -> StepTarget {
+    StepTarget::Next
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn target_restart() -> StepTarget {
+    StepTarget::Restart
+}
+
+pub fn is_reserved_target(name: &str) -> bool {
+    matches!(
+        name,
+        "next" | "continue" | "repeat" | "restart" | "halt" | "success" | "abort"
+    )
+}
+
+/// A resolved target, used by runners and simulation so they never look up
+/// step names per iteration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Route {
+    Step(usize),
+    Repeat,
+    Restart,
+    Halt,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompiledStep {
+    pub on_success: Route,
+    pub on_fail: Route,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledFlow {
+    pub steps: Vec<CompiledStep>,
 }
 
 impl BuildPlan {
     pub fn from_toml(source: &str) -> Result<Self, BuildError> {
-        let plan: BuildPlan = toml::from_str(source)?;
+        let mut plan: BuildPlan = toml::from_str(source)?;
+        plan.normalize_legacy();
         plan.validate_shape()?;
         Ok(plan)
     }
 
     pub fn to_toml(&self) -> Result<String, BuildError> {
         Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Non-fatal migration notices, such as an ignored `max_attempts`.
+    pub fn warnings(&self) -> Vec<String> {
+        self.steps
+            .iter()
+            .enumerate()
+            .filter_map(|(index, step)| {
+                step.max_attempts.map(|_| {
+                    format!(
+                        "steps[{index}] `{}`: max_attempts is ignored; remove it and use on_fail = \"repeat\" to loop",
+                        step.name
+                    )
+                })
+            })
+            .collect()
     }
 
     pub fn validate_shape(&self) -> Result<(), BuildError> {
@@ -249,27 +377,28 @@ impl BuildPlan {
         );
         validate_costs(&self.costs, &mut errors);
 
-        let mut current = start_rarity(self.start);
         for (index, step) in self.steps.iter().enumerate() {
-            let label = format!("steps[{index}]");
-            if step.name.trim().is_empty() {
-                errors.push(format!("{label}.name must not be empty"));
-            }
-            if step.max_attempts == Some(0) {
-                errors.push(format!("{label}.max_attempts must be > 0"));
-            }
-            Plan::validate_goal_shape(&step.goal, &mut errors);
-            let output = step.action.output_rarity(current);
-            validate_goal_for_caps(&step.goal, output.caps(), &label, &mut errors);
-            if !step.action.input_allowed(current) {
+            if step.action == StepAction::Check && step.automatic_success {
                 errors.push(format!(
-                    "{label} action {} cannot start from {:?} (input {:?})",
-                    step.action.label(),
-                    current,
-                    current
+                    "steps[{index}] `{}`: check steps cannot use automatic_success",
+                    step.name
                 ));
             }
-            current = output;
+            if !step.automatic_success {
+                Plan::validate_goal_shape(&step.goal, &mut errors);
+            }
+        }
+
+        let flow = match self.resolve_targets() {
+            Ok(flow) => Some(flow),
+            Err(target_errors) => {
+                errors.extend(target_errors);
+                None
+            }
+        };
+        if let Some(flow) = &flow {
+            self.validate_graph(flow, &mut errors);
+            self.validate_rarity_and_caps(flow, &mut errors);
         }
 
         if errors.is_empty() {
@@ -279,14 +408,357 @@ impl BuildPlan {
         }
     }
 
+    /// Resolve every routed target once for execution and simulation.
+    pub fn compile(&self) -> Result<CompiledFlow, BuildError> {
+        self.resolve_targets()
+            .map_err(|errors| BuildError::Invalid(errors.join("; ")))
+    }
+
+    fn normalize_legacy(&mut self) {
+        for step in &mut self.steps {
+            if step.max_attempts.is_some()
+                && step.action.is_loop()
+                && matches!(step.on_fail, StepTarget::Restart | StepTarget::Next)
+            {
+                step.on_fail = StepTarget::Repeat;
+            }
+        }
+    }
+
+    fn resolve_targets(&self) -> Result<CompiledFlow, Vec<String>> {
+        let mut errors = Vec::new();
+        let mut indices: HashMap<String, usize> = HashMap::new();
+        for (index, step) in self.steps.iter().enumerate() {
+            let name = step.name.trim();
+            if name.is_empty() {
+                errors.push(format!("steps[{index}].name must not be empty"));
+                continue;
+            }
+            if is_reserved_target(name) {
+                errors.push(format!(
+                    "steps[{index}].name `{name}` is a reserved target word"
+                ));
+            }
+            if indices.insert(name.to_string(), index).is_some() {
+                errors.push(format!("steps[{index}].name `{name}` is not unique"));
+            }
+        }
+
+        let mut compiled = Vec::with_capacity(self.steps.len());
+        for (index, step) in self.steps.iter().enumerate() {
+            let on_success =
+                self.resolve_target(index, &step.on_success, true, &indices, &mut errors);
+            let on_fail = self.resolve_target(index, &step.on_fail, false, &indices, &mut errors);
+            if let (Some(on_success), Some(on_fail)) = (on_success, on_fail) {
+                compiled.push(CompiledStep {
+                    on_success,
+                    on_fail,
+                });
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(CompiledFlow { steps: compiled })
+        } else {
+            Err(errors)
+        }
+    }
+
+    fn resolve_target(
+        &self,
+        index: usize,
+        target: &StepTarget,
+        success_outcome: bool,
+        indices: &HashMap<String, usize>,
+        errors: &mut Vec<String>,
+    ) -> Option<Route> {
+        let label = format!("steps[{index}] `{}`", self.steps[index].name);
+        match target {
+            StepTarget::Next => {
+                if index + 1 < self.steps.len() {
+                    Some(Route::Step(index + 1))
+                } else if success_outcome {
+                    Some(Route::Halt)
+                } else {
+                    errors.push(format!(
+                        "{label}: on_fail = `next` has no target after the last step; use repeat, restart, halt, or a step name"
+                    ));
+                    None
+                }
+            }
+            StepTarget::Repeat => Some(Route::Repeat),
+            StepTarget::Restart => Some(Route::Restart),
+            StepTarget::Halt => {
+                if success_outcome {
+                    Some(Route::Halt)
+                } else {
+                    errors.push(format!(
+                        "{label}: on_fail cannot target `halt`; use repeat, restart, or a step name"
+                    ));
+                    None
+                }
+            }
+            StepTarget::Step(name) => match indices.get(name) {
+                Some(target_index) if *target_index == index => {
+                    errors.push(format!(
+                        "{label}: a step cannot target itself; use `repeat`"
+                    ));
+                    None
+                }
+                Some(target_index) => Some(Route::Step(*target_index)),
+                None => {
+                    errors.push(format!("{label}: unknown target step `{name}`"));
+                    None
+                }
+            },
+        }
+    }
+
+    fn validate_graph(&self, flow: &CompiledFlow, errors: &mut Vec<String>) {
+        let count = self.steps.len();
+        if count == 0 {
+            return;
+        }
+        let edges = self.graph_edges(flow);
+        let reachable = reachable_steps(&edges, 0);
+        for index in 0..count {
+            if !reachable.contains(&index) {
+                errors.push(format!(
+                    "steps[{index}] `{}` is unreachable from step 0",
+                    self.steps[index].name
+                ));
+            }
+        }
+
+        let success_reachable = self.steps_that_reach_success(flow);
+        for index in reachable.iter().copied() {
+            if !success_reachable.contains(&index) {
+                errors.push(format!(
+                    "steps[{index}] `{}` cannot reach success",
+                    self.steps[index].name
+                ));
+            }
+        }
+
+        if self.has_check_only_cycle(flow, &reachable) {
+            errors.push(
+                "plan contains a cycle of only `check` steps; it cannot change the item"
+                    .to_string(),
+            );
+        }
+    }
+
+    fn graph_edges(&self, flow: &CompiledFlow) -> Vec<Vec<usize>> {
+        flow.steps
+            .iter()
+            .enumerate()
+            .map(|(index, compiled)| {
+                let mut edges = Vec::new();
+                for route in active_routes(&self.steps[index], compiled)
+                    .into_iter()
+                    .flatten()
+                {
+                    match route {
+                        Route::Step(target) => edges.push(target),
+                        Route::Repeat => edges.push(index),
+                        Route::Restart => edges.push(0),
+                        Route::Halt => {}
+                    }
+                }
+                edges
+            })
+            .collect()
+    }
+
+    fn steps_that_reach_success(&self, flow: &CompiledFlow) -> HashSet<usize> {
+        let count = flow.steps.len();
+        let mut reverse = vec![Vec::new(); count];
+        let mut seeds = Vec::new();
+        for (index, compiled) in flow.steps.iter().enumerate() {
+            for route in active_routes(&self.steps[index], compiled)
+                .into_iter()
+                .flatten()
+            {
+                match route {
+                    Route::Step(target) => reverse[target].push(index),
+                    Route::Repeat => reverse[index].push(index),
+                    Route::Restart => reverse[0].push(index),
+                    Route::Halt => seeds.push(index),
+                }
+            }
+        }
+
+        let mut result = HashSet::new();
+        let mut queue = VecDeque::new();
+        for seed in seeds {
+            if result.insert(seed) {
+                queue.push_back(seed);
+            }
+        }
+        while let Some(index) = queue.pop_front() {
+            for predecessor in &reverse[index] {
+                if result.insert(*predecessor) {
+                    queue.push_back(*predecessor);
+                }
+            }
+        }
+        result
+    }
+
+    fn has_check_only_cycle(&self, flow: &CompiledFlow, reachable: &HashSet<usize>) -> bool {
+        fn visit(index: usize, plan: &BuildPlan, flow: &CompiledFlow, state: &mut [u8]) -> bool {
+            state[index] = 1;
+            for route in active_routes(&plan.steps[index], &flow.steps[index])
+                .into_iter()
+                .flatten()
+            {
+                let target = match route {
+                    Route::Step(target) => target,
+                    Route::Repeat => index,
+                    Route::Restart => 0,
+                    Route::Halt => continue,
+                };
+                if plan
+                    .steps
+                    .get(target)
+                    .is_none_or(|step| step.action != StepAction::Check)
+                {
+                    continue;
+                }
+                match state[target] {
+                    0 => {
+                        if visit(target, plan, flow, state) {
+                            return true;
+                        }
+                    }
+                    1 => return true,
+                    _ => {}
+                }
+            }
+            state[index] = 2;
+            false
+        }
+
+        let mut state = vec![0u8; flow.steps.len()];
+        for index in 0..flow.steps.len() {
+            if !reachable.contains(&index)
+                || self.steps[index].action != StepAction::Check
+                || state[index] != 0
+            {
+                continue;
+            }
+            if visit(index, self, flow, &mut state) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn reachable_rarities(&self, flow: &CompiledFlow) -> Vec<HashSet<CraftRarity>> {
+        let count = self.steps.len();
+        let mut rarities = vec![HashSet::new(); count];
+        if count == 0 {
+            return rarities;
+        }
+
+        let start = start_rarity(self.start);
+        rarities[0].insert(start);
+        let mut queue = VecDeque::new();
+        queue.push_back((0usize, start));
+
+        while let Some((index, input)) = queue.pop_front() {
+            let step = &self.steps[index];
+            let output = if step.action == StepAction::Check {
+                input
+            } else {
+                if !step.action.input_allowed(input) {
+                    continue;
+                }
+                step.action.output_rarity(input)
+            };
+
+            for route in active_routes(step, &flow.steps[index])
+                .into_iter()
+                .flatten()
+            {
+                let next = match route {
+                    Route::Step(target) => Some((target, output)),
+                    Route::Repeat => Some((index, output)),
+                    Route::Restart => {
+                        let first = &self.steps[0];
+                        let can_start = first.action.input_allowed(output);
+                        let target_rarity = if can_start || output == CraftRarity::Normal {
+                            output
+                        } else {
+                            CraftRarity::Normal
+                        };
+                        Some((0, target_rarity))
+                    }
+                    Route::Halt => None,
+                };
+                if let Some((target, rarity)) = next {
+                    if rarities[target].insert(rarity) {
+                        queue.push_back((target, rarity));
+                    }
+                }
+            }
+        }
+        rarities
+    }
+
+    fn validate_rarity_and_caps(&self, flow: &CompiledFlow, errors: &mut Vec<String>) {
+        let rarities = self.reachable_rarities(flow);
+        let mut checked: HashSet<(usize, (u8, u8))> = HashSet::new();
+        for (index, set) in rarities.iter().enumerate() {
+            let step = &self.steps[index];
+            let label = format!("steps[{index}]");
+            for input in set {
+                let caps = if step.action == StepAction::Check {
+                    input.caps()
+                } else if !step.action.input_allowed(*input) {
+                    errors.push(format!(
+                        "{label} action {} cannot start from {:?}",
+                        step.action.label(),
+                        input
+                    ));
+                    continue;
+                } else {
+                    step.action.caps(*input)
+                };
+                if step.automatic_success {
+                    continue;
+                }
+                if checked.insert((index, caps)) {
+                    validate_goal_for_caps(&step.goal, caps, &label, errors);
+                }
+            }
+        }
+    }
+
     /// Validate the base, influence set, and every step goal against the pool.
     pub fn validate_pool(&self, data: &PobData) -> Result<Pool, BuildError> {
         let pool = Pool::from_spec(data, &self.base)?;
-        let mut current = start_rarity(self.start);
-        for step in &self.steps {
-            let output = step.action.output_rarity(current);
-            pool.validate_goal(&step.goal, output.caps(), Some(&step.name))?;
-            current = output;
+        let flow = self.compile()?;
+        let rarities = self.reachable_rarities(&flow);
+        let mut checked: HashSet<(usize, (u8, u8))> = HashSet::new();
+        for (index, set) in rarities.iter().enumerate() {
+            let step = &self.steps[index];
+            for input in set {
+                if step.action != StepAction::Check && !step.action.input_allowed(*input) {
+                    continue;
+                }
+                let caps = if step.action == StepAction::Check {
+                    input.caps()
+                } else {
+                    step.action.caps(*input)
+                };
+                if step.automatic_success {
+                    continue;
+                }
+                if checked.insert((index, caps)) {
+                    pool.validate_goal(&step.goal, caps, Some(&step.name))?;
+                }
+            }
         }
         Ok(pool)
     }
@@ -307,9 +779,31 @@ impl BuildPlan {
     pub fn pool(&self, data: &PobData) -> Result<Pool, BuildError> {
         Pool::from_spec(data, &self.base).map_err(BuildError::from)
     }
+}
 
-    pub fn final_goal(&self) -> Option<&Goal> {
-        self.steps.last().map(|step| &step.goal)
+fn reachable_steps(edges: &[Vec<usize>], start: usize) -> HashSet<usize> {
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::new();
+    if start < edges.len() {
+        seen.insert(start);
+        queue.push_back(start);
+    }
+    while let Some(index) = queue.pop_front() {
+        for target in &edges[index] {
+            if seen.insert(*target) {
+                queue.push_back(*target);
+            }
+        }
+    }
+    seen
+}
+
+/// Auto-accept steps have no failure outcome, so their `on_fail` route is dead.
+fn active_routes(step: &PlanStep, compiled: &CompiledStep) -> [Option<Route>; 2] {
+    if step.automatic_success {
+        [Some(compiled.on_success), None]
+    } else {
+        [Some(compiled.on_success), Some(compiled.on_fail)]
     }
 }
 
@@ -553,11 +1047,26 @@ mod tests {
                     }],
                     ..Goal::default()
                 },
-                on_fail: OnFail::Restart,
-                max_attempts: Some(1000),
+                automatic_success: false,
+                on_success: StepTarget::Next,
+                on_fail: StepTarget::Restart,
+                max_attempts: None,
                 augment: AugmentMode::Never,
             }],
             costs: Costs::default(),
+        }
+    }
+
+    fn step(name: &str, action: StepAction, goal: Goal) -> PlanStep {
+        PlanStep {
+            name: name.to_string(),
+            action,
+            goal,
+            automatic_success: false,
+            on_success: StepTarget::Next,
+            on_fail: StepTarget::Restart,
+            max_attempts: None,
+            augment: AugmentMode::Never,
         }
     }
 
@@ -567,6 +1076,276 @@ mod tests {
         let text = plan.to_toml().unwrap();
         let parsed = BuildPlan::from_toml(&text).unwrap();
         assert_eq!(parsed, plan);
+    }
+
+    #[test]
+    fn parses_check_and_named_targets() {
+        let text = r#"
+schema = 2
+name = "flow"
+start = "normal"
+
+[base]
+base_names = ["Test Ring"]
+item_level = 86
+
+[[steps]]
+name = "roll"
+action = "alt"
+on_success = "check"
+on_fail = "repeat"
+
+[steps.goal]
+min_prefixes = 1
+
+[[steps.goal.required]]
+slot = "prefix"
+group = "Life"
+
+[[steps]]
+name = "check"
+action = "check"
+on_success = "halt"
+on_fail = "roll"
+
+[steps.goal]
+
+[[steps.goal.required]]
+group = "Life"
+"#;
+        let plan = BuildPlan::from_toml(text).unwrap();
+        assert_eq!(plan.steps[0].on_fail, StepTarget::Repeat);
+        assert_eq!(
+            plan.steps[0].on_success,
+            StepTarget::Step("check".to_string())
+        );
+        let flow = plan.compile().unwrap();
+        assert_eq!(flow.steps[0].on_fail, Route::Repeat);
+        assert_eq!(flow.steps[0].on_success, Route::Step(1));
+        assert_eq!(flow.steps[1].on_success, Route::Halt);
+        assert_eq!(flow.steps[1].on_fail, Route::Step(0));
+    }
+
+    #[test]
+    fn continue_is_an_alias_for_next() {
+        assert_eq!("continue".parse::<StepTarget>().unwrap(), StepTarget::Next);
+    }
+
+    #[test]
+    fn rejects_abort_token() {
+        let text = r#"
+schema = 2
+name = "abort"
+start = "normal"
+
+[base]
+base_names = ["Test Ring"]
+item_level = 86
+
+[[steps]]
+name = "roll"
+action = "alt"
+on_fail = "abort"
+
+[steps.goal]
+min_prefixes = 1
+
+[[steps.goal.required]]
+slot = "prefix"
+group = "Life"
+"#;
+        let error = BuildPlan::from_toml(text).unwrap_err().to_string();
+        assert!(error.contains("abort"));
+    }
+
+    #[test]
+    fn rejects_duplicate_and_reserved_names() {
+        let mut plan = minimal_plan();
+        plan.steps.push(plan.steps[0].clone());
+        assert!(plan.validate_shape().is_err());
+
+        let mut plan = minimal_plan();
+        plan.steps[0].name = "halt".to_string();
+        assert!(plan.validate_shape().is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_target() {
+        let mut plan = minimal_plan();
+        plan.steps[0].on_success = StepTarget::Step("missing".to_string());
+        assert!(plan.validate_shape().is_err());
+    }
+
+    #[test]
+    fn rejects_self_target() {
+        let mut plan = minimal_plan();
+        plan.steps[0].on_success = StepTarget::Step("life".to_string());
+        let error = plan.validate_shape().unwrap_err().to_string();
+        assert!(error.contains("cannot target itself"));
+    }
+
+    #[test]
+    fn rejects_unreachable_step() {
+        let mut plan = minimal_plan();
+        plan.steps[0].on_success = StepTarget::Halt;
+        plan.steps
+            .push(step("orphan", StepAction::Alt, plan.steps[0].goal.clone()));
+        assert!(plan.validate_shape().is_err());
+    }
+
+    #[test]
+    fn rejects_no_path_to_success() {
+        let mut plan = minimal_plan();
+        plan.steps[0].on_success = StepTarget::Restart;
+        plan.steps[0].on_fail = StepTarget::Restart;
+        assert!(plan.validate_shape().is_err());
+    }
+
+    #[test]
+    fn rejects_check_only_cycle() {
+        let mut plan = minimal_plan();
+        let goal = plan.steps[0].goal.clone();
+        let mut first = step("a", StepAction::Check, goal.clone());
+        first.on_success = StepTarget::Step("b".to_string());
+        first.on_fail = StepTarget::Step("b".to_string());
+        let mut second = step("b", StepAction::Check, goal);
+        second.on_success = StepTarget::Step("a".to_string());
+        second.on_fail = StepTarget::Step("a".to_string());
+        plan.steps = vec![first, second];
+        let error = plan.validate_shape().unwrap_err().to_string();
+        assert!(error.contains("cycle of only"));
+    }
+
+    #[test]
+    fn rejects_last_step_on_fail_next() {
+        let mut plan = minimal_plan();
+        plan.steps[0].on_fail = StepTarget::Next;
+        assert!(plan.validate_shape().is_err());
+    }
+
+    #[test]
+    fn allows_forward_step_targets() {
+        let mut plan = minimal_plan();
+        plan.steps[0].name = "first".to_string();
+        plan.steps[0].on_success = StepTarget::Step("third".to_string());
+        plan.steps[0].on_fail = StepTarget::Step("second".to_string());
+
+        let mut second = step("second", StepAction::Alt, plan.steps[0].goal.clone());
+        second.on_success = StepTarget::Step("third".to_string());
+        second.on_fail = StepTarget::Repeat;
+
+        let mut third = step("third", StepAction::Alt, plan.steps[0].goal.clone());
+        third.on_success = StepTarget::Halt;
+        third.on_fail = StepTarget::Restart;
+
+        plan.steps.push(second);
+        plan.steps.push(third);
+        plan.validate_shape().unwrap();
+        let flow = plan.compile().unwrap();
+        assert_eq!(flow.steps[0].on_success, Route::Step(2));
+        assert_eq!(flow.steps[0].on_fail, Route::Step(1));
+    }
+
+    #[test]
+    fn rejects_halt_on_fail() {
+        let mut plan = minimal_plan();
+        plan.steps[0].on_fail = StepTarget::Halt;
+        let error = plan.validate_shape().unwrap_err().to_string();
+        assert!(error.contains("on_fail") && error.contains("halt"));
+    }
+
+    #[test]
+    fn automatic_success_ignores_the_stored_goal() {
+        let mut plan = minimal_plan();
+        plan.steps[0].automatic_success = true;
+        plan.steps[0].on_success = StepTarget::Halt;
+        // The non-empty goal is preserved but ignored while auto-accept is on.
+        assert!(plan.validate_shape().is_ok());
+    }
+
+    #[test]
+    fn auto_accept_ignores_on_fail_for_reachability() {
+        let mut plan = minimal_plan();
+        plan.steps[0].name = "auto".to_string();
+        plan.steps[0].automatic_success = true;
+        plan.steps[0].goal = Goal::default();
+        plan.steps[0].on_success = StepTarget::Restart;
+        plan.steps[0].on_fail = StepTarget::Step("later".to_string());
+
+        let mut later = step(
+            "later",
+            StepAction::Alt,
+            minimal_plan().steps[0].goal.clone(),
+        );
+        later.on_success = StepTarget::Halt;
+        later.on_fail = StepTarget::Restart;
+        plan.steps.push(later);
+
+        let error = plan.validate_shape().unwrap_err().to_string();
+        assert!(error.contains("unreachable"));
+    }
+
+    #[test]
+    fn check_step_rejects_automatic_success() {
+        let mut plan = minimal_plan();
+        plan.steps[0].action = StepAction::Check;
+        plan.steps[0].automatic_success = true;
+        plan.steps[0].goal = Goal::default();
+        let error = plan.validate_shape().unwrap_err().to_string();
+        assert!(error.contains("check steps cannot use automatic_success"));
+    }
+
+    #[test]
+    fn legacy_max_attempts_normalizes_loop_on_fail() {
+        let text = r#"
+schema = 2
+name = "legacy"
+start = "normal"
+
+[base]
+base_names = ["Test Ring"]
+item_level = 86
+
+[[steps]]
+name = "roll"
+action = "alt"
+on_fail = "restart"
+max_attempts = 1000
+
+[steps.goal]
+min_prefixes = 1
+
+[[steps.goal.required]]
+slot = "prefix"
+group = "Life"
+"#;
+        let plan = BuildPlan::from_toml(text).unwrap();
+        assert_eq!(plan.steps[0].on_fail, StepTarget::Repeat);
+        assert_eq!(plan.steps[0].max_attempts, Some(1000));
+        assert!(!plan.warnings().is_empty());
+    }
+
+    #[test]
+    fn rejects_rare_only_goal_reachable_at_magic() {
+        let mut plan = minimal_plan();
+        plan.steps[0].on_success = StepTarget::Step("check".to_string());
+        let mut check = step("check", StepAction::Check, plan.steps[0].goal.clone());
+        check.goal.min_prefixes = Some(2);
+        check.on_success = StepTarget::Halt;
+        check.on_fail = StepTarget::Step("roll".to_string());
+        plan.steps[0].name = "roll".to_string();
+        plan.steps.push(check);
+        assert!(plan.validate_shape().is_err());
+    }
+
+    #[test]
+    fn check_preserves_rarity_and_accepts_any_input() {
+        assert_eq!(
+            StepAction::Check.output_rarity(CraftRarity::Magic),
+            CraftRarity::Magic
+        );
+        assert_eq!(StepAction::Check.caps(CraftRarity::Rare), (3, 3));
+        assert!(StepAction::Check.input_allowed(CraftRarity::Normal));
     }
 
     #[test]

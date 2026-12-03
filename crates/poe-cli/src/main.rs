@@ -553,13 +553,34 @@ fn print_build_summary(plan: &BuildPlan, summary: &poe_craft::BuildSummary) {
         summary.prefixes, summary.suffixes, summary.steps
     );
     for (index, step) in plan.steps.iter().enumerate() {
-        println!(
-            "  steps[{}]: {} | {} | on_fail {:?}",
-            index,
-            step.name,
-            step.action.label(),
-            step.on_fail,
-        );
+        let mode = if step.automatic_success {
+            " | auto accept"
+        } else {
+            ""
+        };
+        if step.automatic_success {
+            println!(
+                "  steps[{}]: {} | {}{} | on_success -> {}",
+                index,
+                step.name,
+                step.action.label(),
+                mode,
+                step.on_success,
+            );
+        } else {
+            println!(
+                "  steps[{}]: {} | {}{} | on_success -> {} | on_fail -> {}",
+                index,
+                step.name,
+                step.action.label(),
+                mode,
+                step.on_success,
+                step.on_fail,
+            );
+        }
+    }
+    for warning in plan.warnings() {
+        println!("  warning: {warning}");
     }
 }
 
@@ -916,21 +937,18 @@ fn plan_check(cache: &Path, plan_path: &Path, item_path: &Path, json: bool) -> R
             let pool = plan
                 .validate_pool(&data)
                 .context("validating plan against data")?;
-            let mut runner = StepRunner::new();
-            runner.observe(plan, &state);
-            let goal = if runner.finished {
-                plan.final_goal()
-            } else {
-                runner.target_goal(plan)
-            };
-            let evaluation = goal
-                .map(|goal| evaluate(goal, &state))
-                .unwrap_or_else(|| evaluate(&poe_craft::Goal::default(), &state));
+            let flow = plan.compile().context("compiling plan flow")?;
+            let mut runner = StepRunner::new(plan.steps.len());
+            runner.settle(plan, &flow, &state);
             let action = if runner.finished || runner.failed.is_some() {
                 poe_craft::NextAction::Stop
             } else {
-                runner.next_action(plan, &state)
+                runner.next_action(plan, &flow, &state)
             };
+            let goal = runner.target_goal(plan);
+            let evaluation = goal
+                .map(|goal| evaluate(goal, &state))
+                .unwrap_or_else(|| evaluate(&poe_craft::Goal::default(), &state));
             let step_info = plan
                 .steps
                 .get(runner.current_step)

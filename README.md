@@ -182,12 +182,14 @@ See `docs/phase-3.md` and `docs/phase-4.md` for the safety model and UI notes.
 
 ## Step plans (schema 2)
 
-Plans can now describe an ordered currency pipeline instead of a single fixed strategy:
+Plans describe a routed currency flow. Every step has a goal and two outcomes:
+`on_success` and `on_fail`. A currency step applies one action and then checks
+its goal; `on_fail = "repeat"` is how a step keeps rolling until the goal is
+hit. A `check` step applies no currency and only evaluates its goal.
 
 ```toml
 schema = 2
 name = "ES boots"
-start = "normal"
 
 [base]
 item_class = "Boots"
@@ -199,7 +201,8 @@ influences = [] # shaper | elder | crusader | redeemer | hunter | warlord, max 2
 [[steps]]
 name = "ES% prefix"
 action = "alt"
-on_fail = "restart"
+on_success = "Check life"
+on_fail = "repeat" # keep applying alt until the goal passes
 
 [steps.goal]
 min_prefixes = 1
@@ -208,12 +211,67 @@ min_prefixes = 1
 slot = "prefix"
 group = "LocalEnergyShieldPercent"
 min_tier = 2
+
+[[steps]]
+name = "Check life"
+action = "check"
+on_success = "halt" # end the craft successfully
+on_fail = "ES% prefix" # otherwise reroll
+
+[steps.goal]
+
+[[steps.goal.required]]
+group = "IncreasedLife"
+min_value = 80
 ```
+
+Targets are `next`, `repeat` (re-enter the same step), `restart` (step 0 with
+the usual reset/scour behavior), `halt`, or another step's name. `halt` is only
+valid on `on_success`; it ends the craft and marks it a success. Steps are
+referenced by name, so names must be unique and may not be one of those reserved
+words. A step's own name is not offered as one of its targets; use `repeat` for
+a self-loop. `on_success` defaults to `next`; `on_fail` defaults to `restart`.
+When a step is already satisfied on entry it advances without spending currency,
+except when the flow routes back to it, in which case it applies the action
+again. `on_fail = "continue"` is accepted as an alias for `next`.
+
+Set `automatic_success = true` on a currency step (shown as **auto accept** in
+the Plan tab) to accept it as soon as the currency application itself succeeds,
+without evaluating its goal. The goal is preserved but ignored while the option
+is on, so unchecking it restores the hidden mod selection. Auto-accept steps
+have no `on_fail` outcome: the route is hidden and unused, and a currency that
+cannot be applied stops the run instead of taking a failure branch. This
+decouples the currency application from condition checks and lets several
+currency paths converge on the same `check` step.
+
+```toml
+[[steps]]
+name = "Transmute attempt"
+action = "transmute"
+automatic_success = true
+on_success = "Check the result"
+on_fail = "restart"
+```
+
+The plan is validated as a flow before it runs or simulates:
+
+- every name resolves and every step is reachable,
+- every step can reach `halt` (there is no `abort` terminal),
+- `on_fail` cannot target `halt`,
+- there is no cycle made only of `check` steps,
+- a goal is valid for every item rarity that can reach its step,
+- `automatic_success` is not a `check` step (its goal is ignored),
+- `on_fail = "next"` on the last step is rejected.
+
+`max_attempts` is no longer used. Old plans still load; a loop action with a
+`max_attempts` value is migrated to `on_fail = "repeat"`, the count is ignored,
+and validation prints a warning. Use `on_fail = "repeat"` explicitly. The live
+session's step/currency/time budgets remain the hard runtime backstop.
 
 Run `poe plan validate plans/es-boots-alt-regal-steps.toml` for validation and analytic estimates, or `poe plan simulate ...` for Monte Carlo per-step probabilities. The UI **Plan** tab authors and saves schema 2 plans, and the **Simulate** tab validates and simulates them.
 
 When the plan uses a concrete base, up to two distinct classic influences can be selected. An influence adds that base's PoB influence spawn tags to the explicit pool, enabling the matching influence-specific mods with their own weights. Live runs block an item whose influence set differs from the plan; `poe plan check` reports the mismatch as a warning.
 
-Valid step actions: `transmute`, `alt`, `alt_aug`, `augment`, `regal`, `alch`, `exalt`, `scour`, `scour_alch`, `chaos`, `annul`. Every step has an acceptance goal; `on_fail = "restart" | "continue" | "abort"` controls what happens when an action does not satisfy it. `exalt` is a single-use step that adds a mod to a Rare item from the remaining weighted pool; `annul` is a single-use step that removes one random explicit mod from a Magic or Rare item. Live runs automatically use one Scroll of Wisdom first when the starting item is unidentified.
+Valid step actions: `transmute`, `alt`, `alt_aug`, `augment`, `regal`, `alch`, `exalt`, `scour`, `scour_alch`, `chaos`, `annul`, `check`. `exalt` is a single-use step that adds a mod to a Rare item from the remaining weighted pool; `annul` is a single-use step that removes one random explicit mod from a Magic or Rare item; `check` evaluates its goal without spending currency. Live runs automatically use one Scroll of Wisdom first when the starting item is unidentified.
 
 Schema 1 plans remain supported. Old data caches are rebuilt automatically because the cache now carries a schema header.

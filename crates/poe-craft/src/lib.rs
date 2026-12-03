@@ -8,8 +8,9 @@ pub mod sim;
 pub mod state;
 
 pub use build::{
-    base_influences, bases_for_class, is_supported_base, supported_classes, BuildError,
-    BuildOptions, BuildPlan, BuildSummary, OnFail, PlanFile, PlanStep, StepAction, BUILD_SCHEMA,
+    base_influences, bases_for_class, is_reserved_target, is_supported_base, supported_classes,
+    BuildError, BuildOptions, BuildPlan, BuildSummary, CompiledFlow, CompiledStep, PlanFile,
+    PlanStep, Route, StepAction, StepTarget, BUILD_SCHEMA,
 };
 pub use conflict::{conflict_key, mods_conflict, UsedMods};
 pub use eval::{evaluate, requirement_matches, GoalEvaluation};

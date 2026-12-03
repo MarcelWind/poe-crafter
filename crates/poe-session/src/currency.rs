@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use poe_craft::{Costs, NextAction, OnFail, PlanFile, StepAction};
+use poe_craft::{Costs, NextAction, PlanFile, StepAction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -105,7 +105,7 @@ pub fn plan_currencies(plan: &PlanFile) -> Option<Vec<Currency>> {
     let mut currencies = BTreeSet::new();
     let mut reset_may_need_scour = false;
     for step in &plan.steps {
-        if step.on_fail == OnFail::Restart {
+        if step.on_success.is_restart() || (!step.automatic_success && step.on_fail.is_restart()) {
             reset_may_need_scour = true;
         }
         // Include every currency `BuildRunner::next_action` can return for this
@@ -154,6 +154,7 @@ pub fn plan_currencies(plan: &PlanFile) -> Option<Vec<Currency>> {
                 currencies.insert(Currency::Chaos);
                 currencies.insert(Currency::Scour);
             }
+            StepAction::Check => {}
         }
     }
     if reset_may_need_scour {

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-03
+
 ### Added
 
 - Classic item influences (Shaper, Elder, Crusader, Redeemer, Hunter, Warlord)
@@ -17,6 +19,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Parsed item influence reporting and resolver base tags for influence mods.
 - Influence mismatch warnings in `plan check` and a hard block before live
   sessions spend currency on a mismatched item.
+
+### Changed
+
+- Schema-2 steps are now nodes in a routed flow. Each step has an `on_success`
+  and `on_fail` target (`next`, `repeat`, `restart`, `halt`, or another step by
+  name). `halt` ends the craft successfully and is only valid on `on_success`.
+- Added condition-check steps (`action = "check"`) that evaluate a goal without
+  spending currency, enabling conditional branches and explicit success checks.
+- Added `automatic_success = true` for currency steps (shown as **auto accept**):
+  the step is accepted as soon as the application succeeds, without evaluating
+  its goal. The stored goal is preserved but hidden/ignored, so unchecking the
+  option restores the selection. Auto-accept steps have no `on_fail` outcome;
+  the route is hidden and unused, and an application that cannot go through
+  stops the run. This decouples currency application from condition checks so
+  that multiple paths can converge on the same check step.
+- `on_fail = "repeat"` is now the loop mechanism for currency steps. Steps
+  apply one action per evaluation; there is no separate loop/single-use
+  execution mode.
+- Removed the per-step `max_attempts` cap and the `abort` target. Plans are
+  validated for reachability, a path to `halt`, no check-only cycles, no
+  `halt` on `on_fail`, ignored goals on auto-accept steps, and goal/rarity
+  compatibility. Existing plans with `max_attempts` still load; loop actions
+  are migrated to `on_fail = "repeat"` with a warning.
+- Plan-tab step editing now exposes `on_success`/`on_fail` target pickers,
+  condition-check steps, rename-safe references, auto-accept steps, and `halt`
+  routing; a step's own name is not offered as a target.
 
 ## [0.3.1] - 2026-12-02
 
@@ -107,5 +135,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed obsolete advanced stash helper resources and tracked example plans
   from the repository.
 
+[0.3.2]: https://github.com/MarcelWind/poe-crafter/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/MarcelWind/poe-crafter/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/MarcelWind/poe-crafter/compare/v0.2.0...v0.3.0

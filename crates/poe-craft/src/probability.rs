@@ -116,7 +116,8 @@ pub fn analytic_estimates(plan: &BuildPlan, pool: &Pool) -> Vec<Option<StepEstim
         | StepAction::Scour
         | StepAction::AltAug
         | StepAction::Exalt
-        | StepAction::Annul => {
+        | StepAction::Annul
+        | StepAction::Check => {
             return estimates;
         }
     };
@@ -175,7 +176,7 @@ fn start_supports(start: StartRarity, action: StepAction) -> bool {
         StepAction::Chaos => start != StartRarity::Magic,
         StepAction::Augment | StepAction::Regal => start == StartRarity::Magic,
         StepAction::Scour => start != StartRarity::Normal,
-        StepAction::Exalt | StepAction::Annul => false,
+        StepAction::Exalt | StepAction::Annul | StepAction::Check => false,
     }
 }
 

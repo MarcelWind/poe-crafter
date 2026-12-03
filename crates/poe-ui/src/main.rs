@@ -13,9 +13,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use eframe::egui;
 use poe_craft::{
     analytic_estimates, attempts_for_confidence, base_influences, conflict_key, expected_attempts,
-    is_supported_base, simulate_build_streaming, AugmentMode, BaseSpec, BuildOptions, BuildPlan,
-    BuildSimLimit, BuildSimProgress, Costs, EstimateSource, Goal, Influence, OnFail, PlanFile,
-    PlanStep, Pool, PoolMod, Requirement, SimError, Slot, StartRarity, StepAction, StepEstimate,
+    is_reserved_target, is_supported_base, simulate_build_streaming, AugmentMode, BaseSpec,
+    BuildOptions, BuildPlan, BuildSimLimit, BuildSimProgress, Costs, EstimateSource, Goal,
+    Influence, PlanFile, PlanStep, Pool, PoolMod, Requirement, SimError, Slot, StartRarity,
+    StepAction, StepEstimate, StepTarget,
 };
 use poe_data::{load_cache, BaseItem, PobData};
 use poe_input::{
@@ -2489,6 +2490,13 @@ impl eframe::App for PoEApp {
                     ui.spinner();
                 }
             });
+            if let Some(builder) = &self.builder {
+                if !builder.output.is_empty() {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&builder.output).monospace()).wrap(),
+                    );
+                }
+            }
             ui.add_space(2.0);
         });
 
@@ -2581,10 +2589,6 @@ impl PoEApp {
             .id_salt("plan_tab_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.heading("Plan");
-                ui.label(
-                    "Author a step-based schema 2 plan, save it, then simulate or run it from the other tabs.",
-                );
                 if !self.ensure_builder_loaded(ui) {
                     return;
                 }
@@ -3098,13 +3102,6 @@ fn output(ui: &mut egui::Ui, text: &str) {
         .show(ui, |ui| {
             ui.monospace(text);
         });
-}
-
-/// Output block that grows with its content so an outer scroll area can handle it.
-fn output_block(ui: &mut egui::Ui, text: &str) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.add(egui::Label::new(egui::RichText::new(text).monospace()).wrap());
-    });
 }
 
 fn format_currency_counts(counts: &BTreeMap<Currency, u64>) -> String {
@@ -3871,6 +3868,7 @@ struct BuilderState {
     mod_slot: Slot,
     mod_weighted: bool,
     active_step: usize,
+    new_step_action: StepAction,
     pool: Option<Pool>,
     output: String,
     base_key: String,
@@ -3912,8 +3910,10 @@ impl BuilderState {
             steps: vec![PlanStep {
                 name: "Step 1".to_string(),
                 action: StepAction::Alt,
-                goal: default_goal(),
-                on_fail: OnFail::Restart,
+                goal: Goal::default(),
+                automatic_success: false,
+                on_success: StepTarget::Next,
+                on_fail: StepTarget::Restart,
                 max_attempts: None,
                 augment: AugmentMode::IfNeeded,
             }],
@@ -3937,6 +3937,7 @@ impl BuilderState {
             mod_slot: Slot::Prefix,
             mod_weighted: false,
             active_step: 0,
+            new_step_action: StepAction::Alt,
             pool: None,
             output: "Set a base, add steps, and add mods to each step.".to_string(),
             base_key,
@@ -4281,12 +4282,9 @@ impl BuilderState {
         plan_file_chosen: &mut bool,
     ) {
         ui.horizontal(|ui| {
-            ui.label("Name");
             ui.add(egui::TextEdit::singleline(&mut self.plan.name).desired_width(220.0));
-        });
-        let mut save_as = false;
-        let mut load = false;
-        ui.horizontal(|ui| {
+            let mut save_as = false;
+            let mut load = false;
             if ui.button("Save").clicked() {
                 if *plan_file_chosen {
                     self.save(plan_path.as_str());
@@ -4303,26 +4301,26 @@ impl BuilderState {
             if ui.button("Validate").clicked() {
                 self.validate();
             }
+            if save_as {
+                let current = plan_path.clone();
+                if let Some(selected) = pick_path(&current, PathKind::SaveFile, "plans") {
+                    *plan_path = selected.display().to_string();
+                    *plan_file_chosen = true;
+                    self.save(plan_path.as_str());
+                }
+            }
+            if load {
+                let current = plan_path.clone();
+                if let Some(selected) = pick_path(&current, PathKind::File, "plans") {
+                    *plan_path = selected.display().to_string();
+                    *plan_file_chosen = true;
+                    self.load_from_path(plan_path.as_str());
+                    // The name field was rendered before the dialog closed; repaint
+                    // so it immediately shows the loaded plan's name.
+                    ui.ctx().request_repaint();
+                }
+            }
         });
-        if save_as {
-            let current = plan_path.clone();
-            if let Some(selected) = pick_path(&current, PathKind::SaveFile, "plans") {
-                *plan_path = selected.display().to_string();
-                *plan_file_chosen = true;
-                self.save(plan_path.as_str());
-            }
-        }
-        if load {
-            let current = plan_path.clone();
-            if let Some(selected) = pick_path(&current, PathKind::File, "plans") {
-                *plan_path = selected.display().to_string();
-                *plan_file_chosen = true;
-                self.load_from_path(plan_path.as_str());
-                // The name field was rendered before the dialog closed; repaint
-                // so it immediately shows the loaded plan's name.
-                ui.ctx().request_repaint();
-            }
-        }
     }
 
     fn load_from_path(&mut self, plan_path: &str) {
@@ -4356,8 +4354,6 @@ impl BuilderState {
 
     fn ui(&mut self, ui: &mut egui::Ui, plan_path: &mut String, plan_file_chosen: &mut bool) {
         self.plan_header_ui(ui, plan_path, plan_file_chosen);
-        ui.separator();
-        output_block(ui, &self.output);
         ui.separator();
         ui.heading("Base");
         ui.horizontal(|ui| {
@@ -4533,34 +4529,32 @@ impl BuilderState {
                 self.plan.base.base_names.join(", ")
             ));
         }
-        let mut influence_change = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Influences");
-            if self.available_influences.is_empty() {
-                ui.small("this base does not support influences");
-                return;
-            }
-            let selected_count = self.plan.base.influences.len();
-            for influence in Influence::ALL {
-                let supported = self.available_influences.contains(&influence);
-                let mut checked = self.plan.base.influences.contains(&influence);
-                let can_toggle = supported && (checked || selected_count < 2);
-                let mut response = ui.add_enabled(
-                    can_toggle,
-                    egui::Checkbox::new(&mut checked, influence.display()),
-                );
-                if !supported {
-                    response = response.on_disabled_hover_text("not supported by this base");
-                } else if !checked && selected_count >= 2 {
-                    response = response.on_disabled_hover_text("at most two influences");
+        if !self.available_influences.is_empty() {
+            let mut influence_change = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Influences");
+                let selected_count = self.plan.base.influences.len();
+                for influence in Influence::ALL {
+                    let supported = self.available_influences.contains(&influence);
+                    let mut checked = self.plan.base.influences.contains(&influence);
+                    let can_toggle = supported && (checked || selected_count < 2);
+                    let mut response = ui.add_enabled(
+                        can_toggle,
+                        egui::Checkbox::new(&mut checked, influence.display()),
+                    );
+                    if !supported {
+                        response = response.on_disabled_hover_text("not supported by this base");
+                    } else if !checked && selected_count >= 2 {
+                        response = response.on_disabled_hover_text("at most two influences");
+                    }
+                    if response.changed() {
+                        influence_change = Some((influence, checked));
+                    }
                 }
-                if response.changed() {
-                    influence_change = Some((influence, checked));
-                }
+            });
+            if let Some((influence, enabled)) = influence_change {
+                self.set_influence(influence, enabled);
             }
-        });
-        if let Some((influence, enabled)) = influence_change {
-            self.set_influence(influence, enabled);
         }
         self.sync_base();
 
@@ -4569,6 +4563,14 @@ impl BuilderState {
         let mut remove_step = None;
         for index in 0..self.plan.steps.len() {
             let mut step = self.plan.steps[index].clone();
+            let old_name = step.name.clone();
+            let current_name = step.name.clone();
+            let step_names = self
+                .plan
+                .steps
+                .iter()
+                .map(|step| step.name.clone())
+                .collect::<Vec<_>>();
             ui.push_id(("builder_step", index), |ui| {
                 egui::CollapsingHeader::new(format!("{}. {}", index + 1, step.name))
                     .id_salt(("builder_step_header", index))
@@ -4595,23 +4597,9 @@ impl BuilderState {
                                         );
                                     }
                                 });
-                            ui.label("On fail");
-                            egui::ComboBox::from_id_salt(("builder_fail", index))
-                                .selected_text(format!("{:?}", step.on_fail))
-                                .width(70.0)
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut step.on_fail,
-                                        OnFail::Restart,
-                                        "restart",
-                                    );
-                                    ui.selectable_value(
-                                        &mut step.on_fail,
-                                        OnFail::Continue,
-                                        "continue",
-                                    );
-                                    ui.selectable_value(&mut step.on_fail, OnFail::Abort, "abort");
-                                });
+                            if step.action == StepAction::Check {
+                                ui.label("goal check only");
+                            }
                             if step.action == StepAction::AltAug {
                                 ui.label("Augment");
                                 egui::ComboBox::from_id_salt(("builder_aug", index))
@@ -4639,29 +4627,110 @@ impl BuilderState {
                                 remove_step = Some(index);
                             }
                         });
-                        edit_goal(ui, &mut step.goal, self.pool.as_ref());
+                        if step.action == StepAction::Check {
+                            step.automatic_success = false;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            if step.action != StepAction::Check {
+                                ui.checkbox(&mut step.automatic_success, "auto accept");
+                            }
+                            ui.label("On success");
+                            edit_step_target(
+                                ui,
+                                ("builder_success", index),
+                                &step_names,
+                                &current_name,
+                                true,
+                                &mut step.on_success,
+                            );
+                            if !step.automatic_success {
+                                ui.label("On fail");
+                                edit_step_target(
+                                    ui,
+                                    ("builder_fail", index),
+                                    &step_names,
+                                    &current_name,
+                                    false,
+                                    &mut step.on_fail,
+                                );
+                            }
+                        });
+                        if !step.automatic_success {
+                            edit_goal(ui, &mut step.goal, self.pool.as_ref());
+                        }
                     });
             });
+            if step.action == StepAction::Check {
+                step.max_attempts = None;
+            }
+            let new_name = step.name.trim().to_string();
+            let renamed = new_name != old_name;
             self.plan.steps[index] = step;
+            if renamed {
+                let invalid = new_name.is_empty()
+                    || is_reserved_target(&new_name)
+                    || self
+                        .plan
+                        .steps
+                        .iter()
+                        .enumerate()
+                        .any(|(other, step)| other != index && step.name == new_name);
+                if invalid {
+                    self.plan.steps[index].name = old_name;
+                    self.output = "Step names must be unique and not reserved.".to_string();
+                } else {
+                    rename_step_targets(&mut self.plan.steps, &old_name, &new_name);
+                }
+            }
         }
         if let Some(index) = remove_step {
             if self.plan.steps.len() > 1 {
+                let removed_name = self.plan.steps[index].name.clone();
                 self.plan.steps.remove(index);
+                for step in &mut self.plan.steps {
+                    if step.on_success == StepTarget::Step(removed_name.clone()) {
+                        step.on_success = StepTarget::Next;
+                    }
+                    if step.on_fail == StepTarget::Step(removed_name.clone()) {
+                        step.on_fail = StepTarget::Next;
+                    }
+                }
                 self.active_step = self.active_step.min(self.plan.steps.len() - 1);
             }
         }
         ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("builder_new_action")
+                .selected_text(self.new_step_action.label())
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for action in all_step_actions() {
+                        ui.selectable_value(&mut self.new_step_action, action, action.label());
+                    }
+                });
             if ui.button("Add step").clicked() {
+                let name =
+                    unique_step_name(&self.plan, &format!("Step {}", self.plan.steps.len() + 1));
                 self.plan.steps.push(PlanStep {
-                    name: format!("Step {}", self.plan.steps.len() + 1),
-                    action: StepAction::Alt,
-                    goal: default_goal(),
-                    on_fail: OnFail::Restart,
+                    name,
+                    action: self.new_step_action,
+                    goal: Goal::default(),
+                    automatic_success: false,
+                    on_success: StepTarget::Next,
+                    on_fail: StepTarget::Restart,
                     max_attempts: None,
-                    augment: AugmentMode::IfNeeded,
+                    augment: if self.new_step_action == StepAction::AltAug {
+                        AugmentMode::IfNeeded
+                    } else {
+                        AugmentMode::Never
+                    },
                 });
                 self.active_step = self.plan.steps.len() - 1;
             }
+        });
+
+        ui.separator();
+        ui.horizontal(|ui| {
             ui.label("Edit mods for");
             egui::ComboBox::from_id_salt("builder_active_step")
                 .selected_text(
@@ -4677,9 +4746,15 @@ impl BuilderState {
                     }
                 });
         });
-
-        ui.separator();
-        ui.heading("Add mod to active step");
+        let active_automatic = self
+            .plan
+            .steps
+            .get(self.active_step)
+            .is_some_and(|step| step.automatic_success);
+        if active_automatic {
+            ui.label("Active step uses auto accept; its goal is hidden and ignored.");
+            return;
+        }
         ui.horizontal(|ui| {
             ui.label("Search");
             ui.text_edit_singleline(&mut self.mod_query);
@@ -4841,11 +4916,80 @@ impl BuilderState {
     }
 }
 
-fn default_goal() -> Goal {
-    Goal {
-        min_prefixes: Some(1),
-        ..Goal::default()
+fn target_label(target: &StepTarget) -> String {
+    match target {
+        StepTarget::Next => "next".to_string(),
+        StepTarget::Repeat => "repeat".to_string(),
+        StepTarget::Restart => "restart".to_string(),
+        StepTarget::Halt => "halt".to_string(),
+        StepTarget::Step(name) => format!("step: {name}"),
     }
+}
+
+fn edit_step_target(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash,
+    step_names: &[String],
+    current_name: &str,
+    allow_halt: bool,
+    target: &mut StepTarget,
+) {
+    // egui caps ComboBox popups at 200px by default, which hides later step
+    // targets below the fold. Grow the popup to fit its rows, bounded by the
+    // space available on the side of the screen with the most room.
+    let eligible = step_names
+        .iter()
+        .filter(|name| name.as_str() != current_name)
+        .count();
+    let rows = 3 + usize::from(allow_halt) + eligible;
+    let row_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+    let screen = ui.ctx().screen_rect();
+    let widget_top = ui.next_widget_position().y;
+    let space_below = (screen.bottom() - widget_top - ui.spacing().interact_size.y - 8.0).max(0.0);
+    let space_above = (widget_top - screen.top() - 8.0).max(0.0);
+    let available = space_below.max(space_above).max(160.0);
+    let height = (rows as f32 * row_height + 12.0).min(available).max(160.0);
+
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(target_label(target))
+        .width(120.0)
+        .height(height)
+        .show_ui(ui, |ui| {
+            for candidate in [StepTarget::Next, StepTarget::Repeat, StepTarget::Restart] {
+                ui.selectable_value(target, candidate.clone(), target_label(&candidate));
+            }
+            if allow_halt {
+                ui.selectable_value(target, StepTarget::Halt, "halt");
+            }
+            for name in step_names {
+                if name == current_name {
+                    continue;
+                }
+                let candidate = StepTarget::Step(name.clone());
+                ui.selectable_value(target, candidate.clone(), format!("step: {name}"));
+            }
+        });
+}
+
+fn rename_step_targets(steps: &mut [PlanStep], old_name: &str, new_name: &str) {
+    for step in steps {
+        if step.on_success == StepTarget::Step(old_name.to_string()) {
+            step.on_success = StepTarget::Step(new_name.to_string());
+        }
+        if step.on_fail == StepTarget::Step(old_name.to_string()) {
+            step.on_fail = StepTarget::Step(new_name.to_string());
+        }
+    }
+}
+
+fn unique_step_name(plan: &BuildPlan, base: &str) -> String {
+    let mut candidate = base.to_string();
+    let mut suffix = 2;
+    while plan.steps.iter().any(|step| step.name == candidate) {
+        candidate = format!("{base} {suffix}");
+        suffix += 1;
+    }
+    candidate
 }
 
 /// Goal counts are edited through pseudo-mod entries so the step's mod lists
@@ -4918,7 +5062,7 @@ enum ModChoice {
     Count(CountKind),
 }
 
-fn all_step_actions() -> [StepAction; 11] {
+fn all_step_actions() -> [StepAction; 12] {
     [
         StepAction::Transmute,
         StepAction::Alt,
@@ -4931,6 +5075,7 @@ fn all_step_actions() -> [StepAction; 11] {
         StepAction::ScourAlch,
         StepAction::Chaos,
         StepAction::Annul,
+        StepAction::Check,
     ]
 }
 
@@ -5825,13 +5970,34 @@ fn validate_build_plan(data: &PobData, plan: &BuildPlan) -> Result<String, Strin
         summary.steps
     );
     for (index, step) in plan.steps.iter().enumerate() {
-        out.push_str(&format!(
-            "  {}. {} ({}) on_fail {:?}\n",
-            index + 1,
-            step.name,
-            step.action.label(),
-            step.on_fail
-        ));
+        let mode = if step.automatic_success {
+            " | auto accept"
+        } else {
+            ""
+        };
+        if step.automatic_success {
+            out.push_str(&format!(
+                "  {}. {} ({}{}) on_success -> {}\n",
+                index + 1,
+                step.name,
+                step.action.label(),
+                mode,
+                step.on_success
+            ));
+        } else {
+            out.push_str(&format!(
+                "  {}. {} ({}{}) on_success -> {} | on_fail -> {}\n",
+                index + 1,
+                step.name,
+                step.action.label(),
+                mode,
+                step.on_success,
+                step.on_fail
+            ));
+        }
+    }
+    for warning in plan.warnings() {
+        out.push_str(&format!("  warning: {warning}\n"));
     }
     for (index, estimate) in analytic_estimates(plan, &pool).into_iter().enumerate() {
         if let Some(estimate) = estimate {
