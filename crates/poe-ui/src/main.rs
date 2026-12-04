@@ -268,7 +268,7 @@ struct VisionState {
     currency_positions: BTreeMap<String, NormPoint>,
     selected_currency: Option<String>,
     currency_tab: Option<u32>,
-    currency_pattern_text: String,
+    currency_image_dirty: bool,
     currency_drag: Option<String>,
     // Retained for the hidden legacy overlay editor.
     edit_layout: bool,
@@ -292,7 +292,7 @@ impl Default for VisionState {
             currency_positions: currency_tab_supported_defaults(),
             selected_currency: Some("alt".to_string()),
             currency_tab: None,
-            currency_pattern_text: String::new(),
+            currency_image_dirty: false,
             currency_drag: None,
             edit_layout: false,
             layout_rect: None,
@@ -764,9 +764,19 @@ impl PoEApp {
                                 egui::TextureOptions::LINEAR,
                             ));
                             self.vision.image = Some(image);
-                            self.vision.message =
-                                "Screenshot captured. Drag a rectangle, then apply it.".to_string();
-                            self.status = "Screenshot captured.".to_string();
+                            self.vision.currency_image_dirty = true;
+                            match self.persist_currency_layout() {
+                                Ok(()) => {
+                                    self.vision.message = "Screenshot captured. Drag a \
+                                        rectangle, then apply it."
+                                        .to_string();
+                                    self.status = "Screenshot captured.".to_string();
+                                }
+                                Err(message) => {
+                                    self.vision.message = message.clone();
+                                    self.status = message;
+                                }
+                            }
                         }
                         Err(error) => {
                             self.vision.message = error.clone();
@@ -1224,7 +1234,7 @@ impl PoEApp {
             painter.text(
                 frame.center(),
                 egui::Align2::CENTER_CENTER,
-                "Capture a stash screenshot or load the pattern image",
+                "Capture a stash screenshot",
                 egui::FontId::proportional(14.0),
                 egui::Color32::GRAY,
             );
@@ -1307,8 +1317,8 @@ impl PoEApp {
                         }
                     }
                 }
-                if response.drag_stopped() {
-                    self.vision.currency_drag = None;
+                if response.drag_stopped() && self.vision.currency_drag.take().is_some() {
+                    self.save_currency_layout();
                 }
                 if response.clicked() {
                     if let Some(pointer) = response.interact_pointer_pos() {
@@ -1347,38 +1357,12 @@ impl PoEApp {
             "Select a currency and drag its square on the left screenshot, or edit its \
              coordinates below.",
         );
+        let mut layout_changed = false;
         ui.horizontal(|ui| {
-            if ui.button("Load saved image").clicked() {
-                let path = self
-                    .calibration
-                    .as_ref()
-                    .and_then(|calibration| calibration.currency_layout.as_ref())
-                    .and_then(|layout| layout.image.as_ref().or(layout.pattern.as_ref()))
-                    .cloned();
-                if let Some(path) = path {
-                    self.load_currency_image(&path);
-                } else {
-                    self.vision.message = "No saved screenshot or pattern image found.".to_string();
-                }
-            }
             if ui.button("Use game defaults").clicked() {
                 self.vision.currency_positions = currency_tab_supported_defaults();
                 self.vision.message = "Loaded default currency positions.".to_string();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Pattern image");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.vision.currency_pattern_text)
-                    .desired_width(300.0),
-            );
-            if ui.button("Load pattern").clicked() {
-                let text = self.vision.currency_pattern_text.trim().to_string();
-                if text.is_empty() {
-                    self.vision.message = "Set a pattern image path first.".to_string();
-                } else {
-                    self.load_currency_image(&PathBuf::from(text));
-                }
+                layout_changed = true;
             }
         });
         ui.horizontal(|ui| {
@@ -1388,10 +1372,13 @@ impl PoEApp {
                 .changed()
             {
                 self.vision.currency_tab = switch_tab.then_some(0);
+                layout_changed = true;
             }
             if let Some(tab) = &mut self.vision.currency_tab {
                 ui.label("Tab index");
-                ui.add(egui::DragValue::new(tab).range(0..=255));
+                if ui.add(egui::DragValue::new(tab).range(0..=255)).changed() {
+                    layout_changed = true;
+                }
             }
         });
 
@@ -1445,46 +1432,16 @@ impl PoEApp {
                         self.vision
                             .currency_positions
                             .insert(key.to_string(), point);
+                        layout_changed = true;
                     }
                     ui.end_row();
                 }
             });
+        if layout_changed {
+            self.save_currency_layout();
+        }
         if !self.vision.message.is_empty() {
             ui.label(&self.vision.message);
-        }
-        ui.horizontal(|ui| {
-            if ui.button("Save currency layout").clicked() {
-                self.save_currency_layout();
-            }
-            if ui.button("Remove saved layout").clicked() {
-                self.remove_currency_layout();
-            }
-        });
-    }
-
-    fn remove_currency_layout(&mut self) {
-        let base = self.calibration_path();
-        let outcome = if let Some(calibration) = self.calibration.as_mut() {
-            calibration.currency_layout = None;
-            calibration
-                .save(&base)
-                .map(|()| {
-                    "Removed the currency layout; manual points are used as the fallback."
-                        .to_string()
-                })
-                .map_err(|error| format!("Cannot save calibration: {error}"))
-        } else {
-            Err("Load a calibration first.".to_string())
-        };
-        match outcome {
-            Ok(message) => {
-                self.vision.message = message.clone();
-                self.status = message;
-            }
-            Err(message) => {
-                self.vision.message = message.clone();
-                self.status = message;
-            }
         }
     }
 
@@ -1503,6 +1460,7 @@ impl PoEApp {
                     egui::TextureOptions::LINEAR,
                 ));
                 self.vision.image = Some(image);
+                self.vision.currency_image_dirty = false;
                 self.vision.message = format!("Loaded {}.", resolved.display());
             }
             Err(error) => {
@@ -1522,22 +1480,17 @@ impl PoEApp {
         positions.extend(layout.positions.clone());
         self.vision.currency_positions = positions;
         self.vision.currency_tab = layout.tab;
-        self.vision.currency_pattern_text = layout
-            .pattern
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_default();
-        if let Some(path) = layout.image.as_ref().or(layout.pattern.as_ref()).cloned() {
+        if let Some(path) = layout.image.clone() {
             self.load_currency_image(&path);
         }
     }
 
-    fn save_currency_layout(&mut self) {
+    fn persist_currency_layout(&mut self) -> Result<(), String> {
         let base = self.calibration_path();
-        let mut layout = self
-            .calibration
-            .as_ref()
-            .and_then(|calibration| calibration.currency_layout.clone())
+        let mut calibration = self.calibration.take().unwrap_or_else(Calibration::empty);
+        let mut layout = calibration
+            .currency_layout
+            .clone()
             .unwrap_or(CurrencyLayout {
                 image: None,
                 pattern: None,
@@ -1546,38 +1499,34 @@ impl PoEApp {
             });
         layout.positions = self.vision.currency_positions.clone();
         layout.tab = self.vision.currency_tab;
-        let pattern = self.vision.currency_pattern_text.trim();
-        layout.pattern = (!pattern.is_empty()).then(|| PathBuf::from(pattern));
-        if let Some(image) = &self.vision.image {
-            match save_currency_image(image, &base, "currency-layout.png") {
-                Ok(path) => layout.image = Some(path),
-                Err(error) => {
-                    self.vision.message = error;
-                    return;
+        layout.pattern = None;
+        if self.vision.currency_image_dirty {
+            if let Some(image) = self.vision.image.clone() {
+                match save_currency_image(&image, &base, "currency-layout.png") {
+                    Ok(path) => {
+                        calibration.set_capture_size(image.width as i32, image.height as i32);
+                        layout.image = Some(path);
+                        self.vision.currency_image_dirty = false;
+                    }
+                    Err(error) => {
+                        self.calibration = Some(calibration);
+                        return Err(format!("Cannot save currency image: {error}"));
+                    }
                 }
             }
         }
-        let outcome = if let Some(calibration) = self.calibration.as_mut() {
-            if let Some(image) = &self.vision.image {
-                calibration.set_capture_size(image.width as i32, image.height as i32);
-            }
-            calibration.currency_layout = Some(layout);
-            calibration
-                .save(&base)
-                .map(|()| format!("Saved currency layout to {}.", base.display()))
-                .map_err(|error| format!("Cannot save currency layout: {error}"))
-        } else {
-            Err("Load a calibration first.".to_string())
-        };
-        match outcome {
-            Ok(message) => {
-                self.vision.message = message.clone();
-                self.status = message;
-            }
-            Err(message) => {
-                self.vision.message = message.clone();
-                self.status = message;
-            }
+        calibration.currency_layout = Some(layout);
+        let result = calibration
+            .save(&base)
+            .map_err(|error| format!("Cannot save currency layout: {error}"));
+        self.calibration = Some(calibration);
+        result
+    }
+
+    fn save_currency_layout(&mut self) {
+        if let Err(message) = self.persist_currency_layout() {
+            self.vision.message = message.clone();
+            self.status = message;
         }
     }
 
