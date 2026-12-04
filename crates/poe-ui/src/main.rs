@@ -3868,7 +3868,6 @@ struct BuilderState {
     mod_slot: Slot,
     mod_weighted: bool,
     active_step: usize,
-    new_step_action: StepAction,
     pool: Option<Pool>,
     output: String,
     base_key: String,
@@ -3937,7 +3936,6 @@ impl BuilderState {
             mod_slot: Slot::Prefix,
             mod_weighted: false,
             active_step: 0,
-            new_step_action: StepAction::Alt,
             pool: None,
             output: "Set a base, add steps, and add mods to each step.".to_string(),
             base_key,
@@ -4355,7 +4353,6 @@ impl BuilderState {
     fn ui(&mut self, ui: &mut egui::Ui, plan_path: &mut String, plan_file_chosen: &mut bool) {
         self.plan_header_ui(ui, plan_path, plan_file_chosen);
         ui.separator();
-        ui.heading("Base");
         ui.horizontal(|ui| {
             ui.label("Search base");
             ui.text_edit_singleline(&mut self.base_query);
@@ -4559,7 +4556,6 @@ impl BuilderState {
         self.sync_base();
 
         ui.separator();
-        ui.heading("Steps");
         let mut remove_step = None;
         for index in 0..self.plan.steps.len() {
             let mut step = self.plan.steps[index].clone();
@@ -4699,35 +4695,21 @@ impl BuilderState {
                 self.active_step = self.active_step.min(self.plan.steps.len() - 1);
             }
         }
-        ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("builder_new_action")
-                .selected_text(self.new_step_action.label())
-                .width(120.0)
-                .show_ui(ui, |ui| {
-                    for action in all_step_actions() {
-                        ui.selectable_value(&mut self.new_step_action, action, action.label());
-                    }
-                });
-            if ui.button("Add step").clicked() {
-                let name =
-                    unique_step_name(&self.plan, &format!("Step {}", self.plan.steps.len() + 1));
-                self.plan.steps.push(PlanStep {
-                    name,
-                    action: self.new_step_action,
-                    goal: Goal::default(),
-                    automatic_success: false,
-                    on_success: StepTarget::Next,
-                    on_fail: StepTarget::Restart,
-                    max_attempts: None,
-                    augment: if self.new_step_action == StepAction::AltAug {
-                        AugmentMode::IfNeeded
-                    } else {
-                        AugmentMode::Never
-                    },
-                });
-                self.active_step = self.plan.steps.len() - 1;
-            }
-        });
+        ui.add_space(8.0);
+        if ui.button("Add step").clicked() {
+            let name = unique_step_name(&self.plan, &format!("Step {}", self.plan.steps.len() + 1));
+            self.plan.steps.push(PlanStep {
+                name,
+                action: StepAction::Alt,
+                goal: Goal::default(),
+                automatic_success: false,
+                on_success: StepTarget::Next,
+                on_fail: StepTarget::Restart,
+                max_attempts: None,
+                augment: AugmentMode::IfNeeded,
+            });
+            self.active_step = self.plan.steps.len() - 1;
+        }
 
         ui.separator();
         ui.horizontal(|ui| {
@@ -4813,85 +4795,79 @@ impl BuilderState {
             }
             groups.sort_by_cached_key(|group| group.text.to_ascii_lowercase());
 
-            egui::ScrollArea::vertical()
-                .id_salt("builder_mods")
-                .max_height(280.0)
-                .show(ui, |ui| {
-                    let mut count_rows = false;
-                    for kind in CountKind::ALL {
-                        if !kind.available_for(mod_slot) {
-                            continue;
-                        }
-                        if !count_rows {
-                            ui.label("Counts");
-                            count_rows = true;
-                        }
-                        let current = active_goal.as_ref().and_then(|goal| kind.get(goal));
-                        let text = match current {
-                            Some(value) => format!("{} (>= {value})", kind.label()),
-                            None => kind.label().to_string(),
-                        };
-                        if ui.selectable_label(current.is_some(), text).clicked() {
-                            chosen = Some(ModChoice::Count(kind));
-                        }
-                    }
-                    if count_rows {
-                        ui.separator();
-                    }
-                    for group in groups.iter().take(50) {
-                        let selection = group.tiers.first().map(|entry| ModSelection {
-                            slot: entry.slot,
-                            group: entry.group.clone(),
-                            affix: entry.affix.clone(),
-                            tier: entry.tier,
-                        });
-                        let selected = selection.as_ref().and_then(|selection| {
-                            active_goal
-                                .as_ref()
-                                .and_then(|goal| find_selected_mod(goal, selection))
-                        });
-                        let group_conflict = group
-                            .tiers
-                            .first()
-                            .and_then(|entry| picker_conflict(entry, &conflict_profiles));
-                        let mut header_text = group.text.clone();
-                        if selected.is_some() {
-                            header_text = format!("\u{2713} {header_text}");
-                        }
-                        if group_conflict.is_some() {
-                            header_text = format!("\u{26a0} {header_text}");
-                        }
-                        let response = egui::CollapsingHeader::new(header_text.as_str())
-                            .id_salt(("builder_mod_group", group.key.as_str()))
-                            .show(ui, |ui| {
-                                for entry in &group.tiers {
-                                    let accepted = tier_is_accepted(selected.as_ref(), entry.tier);
-                                    ui.horizontal(|ui| {
-                                        let row = ui
-                                            .selectable_label(accepted, pool_mod_tier_label(entry));
-                                        if let Some(conflict) = &group_conflict {
-                                            ui.label(
-                                                egui::RichText::new("\u{26a0}")
-                                                    .color(ui.visuals().warn_fg_color),
-                                            )
-                                            .on_hover_text(conflict);
-                                        }
-                                        if row.clicked() {
-                                            chosen = Some(ModChoice::Tier(ModSelection {
-                                                slot: entry.slot,
-                                                group: entry.group.clone(),
-                                                affix: entry.affix.clone(),
-                                                tier: entry.tier,
-                                            }));
-                                        }
-                                    });
+            let mut count_rows = false;
+            for kind in CountKind::ALL {
+                if !kind.available_for(mod_slot) {
+                    continue;
+                }
+                if !count_rows {
+                    ui.label("Counts");
+                    count_rows = true;
+                }
+                let current = active_goal.as_ref().and_then(|goal| kind.get(goal));
+                let text = match current {
+                    Some(value) => format!("{} (>= {value})", kind.label()),
+                    None => kind.label().to_string(),
+                };
+                if ui.selectable_label(current.is_some(), text).clicked() {
+                    chosen = Some(ModChoice::Count(kind));
+                }
+            }
+            if count_rows {
+                ui.separator();
+            }
+            for group in groups.iter().take(50) {
+                let selection = group.tiers.first().map(|entry| ModSelection {
+                    slot: entry.slot,
+                    group: entry.group.clone(),
+                    affix: entry.affix.clone(),
+                    tier: entry.tier,
+                });
+                let selected = selection.as_ref().and_then(|selection| {
+                    active_goal
+                        .as_ref()
+                        .and_then(|goal| find_selected_mod(goal, selection))
+                });
+                let group_conflict = group
+                    .tiers
+                    .first()
+                    .and_then(|entry| picker_conflict(entry, &conflict_profiles));
+                let mut header_text = group.text.clone();
+                if selected.is_some() {
+                    header_text = format!("\u{2713} {header_text}");
+                }
+                if group_conflict.is_some() {
+                    header_text = format!("\u{26a0} {header_text}");
+                }
+                let response = egui::CollapsingHeader::new(header_text.as_str())
+                    .id_salt(("builder_mod_group", group.key.as_str()))
+                    .show(ui, |ui| {
+                        for entry in &group.tiers {
+                            let accepted = tier_is_accepted(selected.as_ref(), entry.tier);
+                            ui.horizontal(|ui| {
+                                let row = ui.selectable_label(accepted, pool_mod_tier_label(entry));
+                                if let Some(conflict) = &group_conflict {
+                                    ui.label(
+                                        egui::RichText::new("\u{26a0}")
+                                            .color(ui.visuals().warn_fg_color),
+                                    )
+                                    .on_hover_text(conflict);
+                                }
+                                if row.clicked() {
+                                    chosen = Some(ModChoice::Tier(ModSelection {
+                                        slot: entry.slot,
+                                        group: entry.group.clone(),
+                                        affix: entry.affix.clone(),
+                                        tier: entry.tier,
+                                    }));
                                 }
                             });
-                        if let Some(conflict) = &group_conflict {
-                            response.header_response.on_hover_text(conflict);
                         }
-                    }
-                });
+                    });
+                if let Some(conflict) = &group_conflict {
+                    response.header_response.on_hover_text(conflict);
+                }
+            }
         } else {
             ui.label("Pool is unavailable; fix the base or influences first.");
         }
