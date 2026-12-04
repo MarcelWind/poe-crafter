@@ -3,6 +3,7 @@
 mod run_stats;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::num::NonZeroIsize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -24,7 +25,10 @@ use poe_input::{
     Calibration, CapturedImage, CostConfig, CurrencyLayout, GridConfig, ImageGuard, ItemConfig,
     ItemSource, NormPoint, NormRect, TabConfig, TabLayout, Win32Game, Win32GameIo,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawWindowHandle,
+    Win32WindowHandle, WindowHandle,
+};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use winapi::shared::windef::HWND;
@@ -2559,6 +2563,7 @@ impl PoEApp {
             &mut self.item_path,
             PathKind::File,
             "samples/items",
+            self.hwnd,
         );
         ui.horizontal(|ui| {
             if ui.button("Load file").clicked() {
@@ -2585,6 +2590,7 @@ impl PoEApp {
     fn plan_tab(&mut self, ui: &mut egui::Ui) {
         let mut plan_path = self.plan_path.clone();
         let mut plan_file_chosen = self.plan_file_chosen;
+        let hwnd = self.hwnd;
         egui::ScrollArea::vertical()
             .id_salt("plan_tab_scroll")
             .auto_shrink([false, false])
@@ -2593,7 +2599,7 @@ impl PoEApp {
                     return;
                 }
                 if let Some(builder) = self.builder.as_mut() {
-                    builder.ui(ui, &mut plan_path, &mut plan_file_chosen);
+                    builder.ui(ui, &mut plan_path, &mut plan_file_chosen, hwnd);
                 }
             });
         if plan_path != self.plan_path {
@@ -3034,7 +3040,14 @@ fn hotkey_row(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) ->
     changed
 }
 
-fn path_row(ui: &mut egui::Ui, label: &str, value: &mut String, kind: PathKind, default_dir: &str) {
+fn path_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut String,
+    kind: PathKind,
+    default_dir: &str,
+    parent: Option<isize>,
+) {
     egui::Grid::new(label)
         .num_columns(2)
         .spacing([8.0, 4.0])
@@ -3048,7 +3061,7 @@ fn path_row(ui: &mut egui::Ui, label: &str, value: &mut String, kind: PathKind, 
                         .font(egui::TextStyle::Monospace),
                 );
                 if ui.button("Browse").clicked() {
-                    if let Some(selected) = pick_path(value, kind, default_dir) {
+                    if let Some(selected) = pick_path(value, kind, default_dir, parent) {
                         *value = selected.display().to_string();
                     }
                 }
@@ -3057,9 +3070,32 @@ fn path_row(ui: &mut egui::Ui, label: &str, value: &mut String, kind: PathKind, 
         });
 }
 
-fn pick_path(current: &str, kind: PathKind, default_dir: &str) -> Option<PathBuf> {
+struct ParentWindow(NonZeroIsize);
+
+impl HasWindowHandle for ParentWindow {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let handle = RawWindowHandle::Win32(Win32WindowHandle::new(self.0));
+        Ok(unsafe { WindowHandle::borrow_raw(handle) })
+    }
+}
+
+impl HasDisplayHandle for ParentWindow {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        Err(HandleError::Unavailable)
+    }
+}
+
+fn pick_path(
+    current: &str,
+    kind: PathKind,
+    default_dir: &str,
+    parent: Option<isize>,
+) -> Option<PathBuf> {
     let current = Path::new(current);
     let mut dialog = rfd::FileDialog::new();
+    if let Some(owner) = parent.and_then(NonZeroIsize::new) {
+        dialog = dialog.set_parent(&ParentWindow(owner));
+    }
     let default = if default_dir == "." {
         std::env::current_dir().ok()
     } else {
@@ -4278,6 +4314,7 @@ impl BuilderState {
         ui: &mut egui::Ui,
         plan_path: &mut String,
         plan_file_chosen: &mut bool,
+        hwnd: Option<isize>,
     ) {
         ui.horizontal(|ui| {
             ui.add(egui::TextEdit::singleline(&mut self.plan.name).desired_width(220.0));
@@ -4301,7 +4338,7 @@ impl BuilderState {
             }
             if save_as {
                 let current = plan_path.clone();
-                if let Some(selected) = pick_path(&current, PathKind::SaveFile, "plans") {
+                if let Some(selected) = pick_path(&current, PathKind::SaveFile, "plans", hwnd) {
                     *plan_path = selected.display().to_string();
                     *plan_file_chosen = true;
                     self.save(plan_path.as_str());
@@ -4309,7 +4346,7 @@ impl BuilderState {
             }
             if load {
                 let current = plan_path.clone();
-                if let Some(selected) = pick_path(&current, PathKind::File, "plans") {
+                if let Some(selected) = pick_path(&current, PathKind::File, "plans", hwnd) {
                     *plan_path = selected.display().to_string();
                     *plan_file_chosen = true;
                     self.load_from_path(plan_path.as_str());
@@ -4350,8 +4387,14 @@ impl BuilderState {
         });
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, plan_path: &mut String, plan_file_chosen: &mut bool) {
-        self.plan_header_ui(ui, plan_path, plan_file_chosen);
+    fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        plan_path: &mut String,
+        plan_file_chosen: &mut bool,
+        hwnd: Option<isize>,
+    ) {
+        self.plan_header_ui(ui, plan_path, plan_file_chosen, hwnd);
         ui.separator();
         ui.horizontal(|ui| {
             ui.label("Search base");
