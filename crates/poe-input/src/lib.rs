@@ -15,9 +15,7 @@ pub use config::{
     AppConfig, ConfigError, CostConfig, HotkeyConfig, ParsedHotkeys, Shortcut, UpdateConfig,
     WindowConfig,
 };
-pub use currency_layout::{
-    currency_tab_layout, currency_tab_slots, currency_tab_supported_defaults,
-};
+pub use currency_layout::currency_tab_supported_defaults;
 pub use game_io::Win32GameIo;
 pub use vision::{
     best_match, find_match_in_region, match_best_of, CapturedImage, GrayImage, MatchParams,

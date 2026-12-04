@@ -20,9 +20,9 @@ use poe_craft::{
 };
 use poe_data::{load_cache, BaseItem, PobData};
 use poe_input::{
-    currency_tab_slots, currency_tab_supported_defaults, global_cursor_position, resolve_relative,
-    AppConfig, Calibration, CapturedImage, CostConfig, CurrencyLayout, GridConfig, ImageGuard,
-    ItemConfig, ItemSource, NormPoint, NormRect, TabConfig, TabLayout, Win32Game, Win32GameIo,
+    currency_tab_supported_defaults, global_cursor_position, resolve_relative, AppConfig,
+    Calibration, CapturedImage, CostConfig, CurrencyLayout, GridConfig, ImageGuard, ItemConfig,
+    ItemSource, NormPoint, NormRect, TabConfig, TabLayout, Win32Game, Win32GameIo,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -1861,7 +1861,7 @@ impl PoEApp {
             .as_ref()
             .and_then(|tab| tab.layout.as_ref().map(|layout| layout.slots.clone()))
             .filter(|slots| !slots.is_empty())
-            .unwrap_or_else(currency_tab_slots);
+            .unwrap_or_default();
         let reference = existing.as_ref().and_then(|tab| {
             tab.layout
                 .as_ref()

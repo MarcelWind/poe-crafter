@@ -1051,7 +1051,17 @@ pub fn resolve_relative(base_file: &Path, relative: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::currency_layout::currency_tab_layout;
+
+    fn test_tab_layout(rect: NormRect) -> TabLayout {
+        TabLayout {
+            reference: None,
+            rect,
+            slots: BTreeMap::from([
+                ("scour".to_string(), NormPoint::new(0.5, 0.5)),
+                ("chaos".to_string(), NormPoint::new(0.6, 0.5)),
+            ]),
+        }
+    }
 
     #[test]
     fn default_path_is_local() {
@@ -1312,7 +1322,7 @@ y = 0.2
                     rows: 12,
                 },
                 header_region: Some(NormRect::new(0.1, 0.02, 0.2, 0.04)),
-                layout: Some(currency_tab_layout(NormRect::new(0.1, 0.1, 0.5, 0.5))),
+                layout: Some(test_tab_layout(NormRect::new(0.1, 0.1, 0.5, 0.5))),
             })
             .unwrap();
         calibration.set_item(
@@ -1551,7 +1561,7 @@ y = 0.2
         );
         assert!(calibration.validate().is_err());
 
-        calibration.tabs[0].layout = Some(currency_tab_layout(NormRect::new(0.1, 0.1, 0.5, 0.5)));
+        calibration.tabs[0].layout = Some(test_tab_layout(NormRect::new(0.1, 0.1, 0.5, 0.5)));
         calibration.validate().unwrap();
         assert!(calibration.point("scour").is_some());
 
