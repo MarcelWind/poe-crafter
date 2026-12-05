@@ -2220,6 +2220,19 @@ impl PoEApp {
             }
             return;
         }
+        if let Some(builder) = &self.builder {
+            if !builder.plan_matches_path(&self.plan_path) {
+                self.status = "Save the plan before starting: the run uses the saved plan file, \
+                    not the Plan tab's unsaved plan."
+                    .to_string();
+                return;
+            }
+            if builder.plan_is_dirty() {
+                self.status =
+                    "The plan has unsaved changes. Save or reload it before starting.".to_string();
+                return;
+            }
+        }
         self.refresh_run_plan_meta();
         let item_anchor = self.pending_item_anchor.take();
         let has_legacy_item = self
@@ -3839,6 +3852,10 @@ fn base_node_at<'a>(root: &'a BaseNode, path: &[usize]) -> Option<&'a BaseNode> 
 struct BuilderState {
     data: Arc<PobData>,
     plan: BuildPlan,
+    /// Snapshot of the plan as last loaded from or written to disk.
+    saved_plan: BuildPlan,
+    /// Path the plan was loaded from or saved to, if any.
+    saved_plan_path: Option<String>,
     base_tree: BaseNode,
     base_paths: BTreeMap<String, Vec<usize>>,
     base_path: Vec<usize>,
@@ -3904,9 +3921,12 @@ impl BuilderState {
             costs: Costs::default(),
         };
         let base_key = base_key(&plan);
+        let saved_plan = plan.clone();
         let mut state = Self {
             data,
             plan,
+            saved_plan,
+            saved_plan_path: None,
             base_tree,
             base_paths,
             base_path,
@@ -3929,7 +3949,7 @@ impl BuilderState {
         state
     }
 
-    fn load_plan(&mut self, plan: BuildPlan) {
+    fn load_plan(&mut self, plan: BuildPlan, plan_path: &str) {
         self.base_query.clear();
         self.active_step = 0;
         let mut plan = plan;
@@ -3952,6 +3972,16 @@ impl BuilderState {
         }
         self.rebuild_pool();
         normalize_value_behaviors(&mut self.plan, self.pool.as_ref());
+        self.saved_plan = self.plan.clone();
+        self.saved_plan_path = Some(plan_path.to_string());
+    }
+
+    fn plan_is_dirty(&self) -> bool {
+        self.plan != self.saved_plan
+    }
+
+    fn plan_matches_path(&self, path: &str) -> bool {
+        self.saved_plan_path.as_deref() == Some(path)
     }
 
     fn select_base_from_plan(&mut self) {
@@ -4255,6 +4285,8 @@ impl BuilderState {
         if had_old {
             let _ = std::fs::remove_file(&backup);
         }
+        self.saved_plan = self.plan.clone();
+        self.saved_plan_path = Some(plan_path.to_string());
         self.output = format!("Saved {}\n{}", path.display(), self.output);
     }
 
@@ -4310,7 +4342,7 @@ impl BuilderState {
     fn load_from_path(&mut self, plan_path: &str) {
         match PlanFile::load(Path::new(plan_path)) {
             Ok(PlanFile::Steps(plan)) => {
-                self.load_plan(plan);
+                self.load_plan(plan, plan_path);
                 self.output = format!("Loaded {plan_path}\n{}", self.output);
             }
             Ok(PlanFile::Legacy(_)) => {
@@ -6762,6 +6794,21 @@ mod tests {
         assert_eq!(state.plan.base.item_class.as_deref(), Some("Gloves"));
         assert!(state.plan.base.tags.contains(&"str_armour".to_string()));
         assert!(state.plan.base.base_names.is_empty());
+    }
+
+    #[test]
+    fn detects_unsaved_plan_changes_against_the_saved_file() {
+        let mut state = BuilderState::new(Arc::new(data()));
+        assert!(!state.plan_matches_path("plans/test.toml"));
+        assert!(!state.plan_is_dirty());
+
+        let plan = state.plan.clone();
+        state.load_plan(plan, "plans/test.toml");
+        assert!(state.plan_matches_path("plans/test.toml"));
+        assert!(!state.plan_is_dirty());
+
+        state.plan.name = "Edited".to_string();
+        assert!(state.plan_is_dirty());
     }
 
     fn with_influences(mut data: PobData, base_name: &str, influences: &[(&str, &str)]) -> PobData {

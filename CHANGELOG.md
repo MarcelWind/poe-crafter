@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - File dialogs are owned by the application window, so they no longer open
   behind it in always-on-top mode.
+- Starting a session with unsaved Plan tab edits, or with the Plan tab loaded
+  from a different file, is now blocked instead of silently running the last
+  saved plan.
 
 ## [0.3.2] - 2026-12-03
 
