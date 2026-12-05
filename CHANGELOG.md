@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-05
+
+### Changed
+
+- Currency calibration now uses explicit per-currency default positions
+  captured from a 2560x1440 client instead of deriving them from a row/column
+  grid; `calibration.toml` `[currency_layout.positions]` still overrides them.
+- The calibration tab saves the currency layout automatically after a drag, a
+  coordinate edit, a tab change, or a new screenshot. The pattern-image input
+  and the manual save/remove layout controls were removed.
+- The Plan tab uses the main scroll area for the mod list, adds new steps
+  directly as Alt without an action dropdown, and drops the Base and Steps
+  headings.
+- `calibration.toml` is now tracked in the repository.
+
+### Fixed
+
+- File dialogs are owned by the application window, so they no longer open
+  behind it in always-on-top mode.
+
 ## [0.3.2] - 2026-12-03
 
 ### Added
@@ -135,6 +155,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed obsolete advanced stash helper resources and tracked example plans
   from the repository.
 
+[0.3.3]: https://github.com/MarcelWind/poe-crafter/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/MarcelWind/poe-crafter/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/MarcelWind/poe-crafter/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/MarcelWind/poe-crafter/compare/v0.2.0...v0.3.0
