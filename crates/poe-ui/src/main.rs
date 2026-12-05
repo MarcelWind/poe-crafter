@@ -36,7 +36,6 @@ use winapi::um::winuser::{
     GetWindowLongPtrW, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, WM_CLOSE, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW,
 };
 
 const DISPLAY_TEXTURE_MAX_SIDE: u32 = 2048;
@@ -92,7 +91,7 @@ fn keep_off_taskbar(hwnd: Option<isize>) {
     let hwnd = hwnd as HWND;
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let desired = (style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+        let desired = style & !WS_EX_APPWINDOW;
         if desired != style {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desired as isize);
             SetWindowPos(

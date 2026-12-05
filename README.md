@@ -77,8 +77,10 @@ always_on_top = false
 
 The UI has no normal taskbar button. Use the notification-area tray icon to
 show or hide the window, or its right-click menu to show, hide, or exit.
-Closing with the title-bar X exits the process. `always_on_top` keeps the UI
-above other windows and can also be changed in Settings.
+The title-bar minimize button minimizes the window; use the tray icon or the
+restore hotkey to bring it back. Closing with the title-bar X exits the
+process. `always_on_top` keeps the UI above other windows and can also be
+changed in Settings.
 
 Item and currency text is read with the game's built-in `Ctrl+C` copy, so it is
 not configurable.

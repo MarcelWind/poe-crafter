@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The standard title-bar minimize and maximize buttons are visible again while
+  the window stays out of the taskbar.
+
 ## [0.3.3] - 2026-12-05
 
 ### Changed
