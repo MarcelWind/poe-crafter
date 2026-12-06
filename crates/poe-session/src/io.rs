@@ -70,5 +70,9 @@ pub trait GameIo {
     /// Release Shift so the remaining held currency returns to its slot.
     fn end_currency(&mut self) -> Result<(), IoError>;
 
+    /// Best-effort cleanup after a successful session. Implementations may
+    /// restore UI state such as leaving the cursor on the crafted item.
+    fn finish_success(&mut self) {}
+
     fn sleep(&mut self, millis: u64);
 }

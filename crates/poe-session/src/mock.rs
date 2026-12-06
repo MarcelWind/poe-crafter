@@ -17,6 +17,7 @@ pub struct MockGame {
     pub applied: Vec<Currency>,
     pub prepared: Vec<Currency>,
     pub prepared_while_held: Vec<Currency>,
+    pub currency_reads: Vec<Currency>,
     held_currency: Option<Currency>,
 }
 
@@ -39,6 +40,7 @@ impl MockGame {
             applied: Vec::new(),
             prepared: Vec::new(),
             prepared_while_held: Vec::new(),
+            currency_reads: Vec::new(),
             held_currency: None,
         }
     }
@@ -75,6 +77,7 @@ impl GameIo for MockGame {
     }
 
     fn read_currency(&mut self, currency: Currency) -> Result<u32, IoError> {
+        self.currency_reads.push(currency);
         Ok(self.currencies.get(&currency).copied().unwrap_or(0))
     }
 

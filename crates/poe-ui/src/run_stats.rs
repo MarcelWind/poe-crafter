@@ -152,7 +152,6 @@ mod tests {
             currency: Some(currency),
             evaluation: None,
             elapsed_seconds: 0.0,
-            warning: None,
             primary,
             accepted,
         }

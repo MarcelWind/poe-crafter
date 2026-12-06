@@ -110,7 +110,6 @@ pub struct SessionProgress {
     pub currency: Option<Currency>,
     pub evaluation: Option<GoalEvaluation>,
     pub elapsed_seconds: f64,
-    pub warning: Option<String>,
     pub primary: bool,
     pub accepted: bool,
 }
@@ -196,7 +195,6 @@ struct SessionEvent {
     after_text: String,
     currency_before: Option<u32>,
     currency_after: Option<u32>,
-    warning: Option<String>,
     evaluation: GoalEvaluation,
     elapsed_seconds: f64,
 }
@@ -479,6 +477,9 @@ impl<'a> CraftSession<'a> {
         match result {
             Ok(mut report) => {
                 cleanup?;
+                if report.success {
+                    self.io.finish_success();
+                }
                 report.warnings = self.warnings.clone();
                 Ok(report)
             }
@@ -512,7 +513,6 @@ impl<'a> CraftSession<'a> {
             currency: None,
             evaluation: Some(current.evaluation.clone()),
             elapsed_seconds: start.elapsed().as_secs_f64(),
-            warning: None,
             primary: false,
             accepted: false,
         });
@@ -676,7 +676,6 @@ impl<'a> CraftSession<'a> {
                         after_text: after.text.clone(),
                         currency_before: None,
                         currency_after: None,
-                        warning: None,
                         evaluation: after.evaluation.clone(),
                         elapsed_seconds: start.elapsed().as_secs_f64(),
                     })?;
@@ -689,7 +688,6 @@ impl<'a> CraftSession<'a> {
                     currency: Some(currency),
                     evaluation: Some(after.evaluation.clone()),
                     elapsed_seconds: start.elapsed().as_secs_f64(),
-                    warning: None,
                     primary,
                     accepted,
                 });
@@ -778,22 +776,26 @@ impl<'a> CraftSession<'a> {
 
                 self.io.apply_currency(currency)?;
 
-                let currency_after = if self.config.verify_currency {
-                    Some(self.io.read_currency(currency)?)
-                } else {
-                    None
-                };
-
                 let mut after = self.read_snapshot()?;
                 if after.identity != current.identity {
                     return Err(SessionError::ItemChanged);
                 }
                 let after_fingerprint = fingerprint(&after.text);
                 let item_changed = after_fingerprint != before_fingerprint;
-                let consumed = match (currency_before, currency_after) {
-                    (Some(before), Some(after_count)) => after_count < before,
-                    _ => false,
+                // A changed item text proves the application went through, so
+                // re-reading the stack adds nothing and a stash stack that
+                // reflows while returning to its slot can only produce a false
+                // mismatch. Only verify consumption when the item is unchanged.
+                let currency_after = if self.config.verify_currency && !item_changed {
+                    Some(self.io.read_currency(currency)?)
+                } else {
+                    None
                 };
+                let consumed = item_changed
+                    || matches!(
+                        (currency_before, currency_after),
+                        (Some(before), Some(after_count)) if after_count < before
+                    );
                 let is_last = last_currency == Some(currency);
                 let transition = if is_last {
                     self.after_action(&after.state, action, consumed || item_changed)
@@ -815,17 +817,10 @@ impl<'a> CraftSession<'a> {
                     (false, false)
                 };
                 after.evaluation = self.current_evaluation(&after.state);
-                let mut warning = None;
                 if let (Some(before), Some(after_count)) = (currency_before, currency_after) {
                     let exact = after_count.checked_add(1) == Some(before);
                     if !exact {
-                        if item_changed {
-                            let message = format!(
-                                "{} count changed {before} -> {after_count} for one item change; possible stack reflow"
-                            , currency);
-                            self.warnings.push(message.clone());
-                            warning = Some(message);
-                        } else if after_count >= before {
+                        if after_count >= before {
                             return Err(SessionError::CurrencyNotConsumed {
                                 currency,
                                 before,
@@ -865,7 +860,6 @@ impl<'a> CraftSession<'a> {
                         after_text: after.text.clone(),
                         currency_before,
                         currency_after,
-                        warning: warning.clone(),
                         evaluation: after.evaluation.clone(),
                         elapsed_seconds: start.elapsed().as_secs_f64(),
                     })?;
@@ -878,7 +872,6 @@ impl<'a> CraftSession<'a> {
                     currency: Some(currency),
                     evaluation: Some(after.evaluation.clone()),
                     elapsed_seconds: start.elapsed().as_secs_f64(),
-                    warning,
                     primary,
                     accepted,
                 });
@@ -979,6 +972,12 @@ impl<'a> CraftSession<'a> {
         };
         self.io.end_currency()?;
         if let Some(before) = held.count_before {
+            // A changed item after the last use already proves the stack was
+            // consumed. Reading it here adds nothing and can report a false
+            // mismatch while a currency-tab stack reflows back into its slot.
+            if held.last_item_changed == Some(true) {
+                return Ok(());
+            }
             let after = self.io.read_currency(held.currency)?;
             let expected = before.saturating_sub(held.uses);
             if after != expected {
@@ -1044,11 +1043,6 @@ impl<'a> CraftSession<'a> {
             return Err(SessionError::CurrencyMissing { currency });
         }
         self.io.apply_currency(currency)?;
-        let after_count = if self.config.verify_currency {
-            Some(self.io.read_currency(currency)?)
-        } else {
-            None
-        };
 
         let after = parse_item(&self.io.read_item()?);
         if !after.flags.identified {
@@ -1056,23 +1050,9 @@ impl<'a> CraftSession<'a> {
                 "item is still unidentified after using a Scroll of Wisdom".to_string(),
             ));
         }
-        if let (Some(before), Some(after_count)) = (before, after_count) {
-            if after_count.checked_add(1) != Some(before) {
-                return Err(if after_count >= before {
-                    SessionError::CurrencyNotConsumed {
-                        currency,
-                        before,
-                        after: after_count,
-                    }
-                } else {
-                    SessionError::CurrencyCountMismatch {
-                        currency,
-                        before,
-                        after: after_count,
-                    }
-                });
-            }
-        }
+        // The identified flag flipped from false to true, which proves the
+        // scroll was consumed. Re-reading the stack here would only add
+        // latency and reflow-related false mismatches.
 
         *currency_actions = (*currency_actions).saturating_add(1);
         *currency_used.entry(currency.key().to_string()).or_insert(0) += 1;
@@ -1084,7 +1064,6 @@ impl<'a> CraftSession<'a> {
             currency: Some(currency),
             evaluation: None,
             elapsed_seconds: start.elapsed().as_secs_f64(),
-            warning: None,
             primary: false,
             accepted: false,
         });
@@ -1711,24 +1690,27 @@ scour = 0.05
     }
 
     #[test]
-    fn warns_but_continues_when_count_mismatch_has_item_change() {
+    fn changed_item_skips_post_apply_currency_read() {
         let data = data();
         let mut game = MockGame::new(no_life(), vec![with_life()], currencies(100));
         game.currency_drop = 31;
         let report = session(&data, &mut game).run().unwrap();
         assert!(report.success);
-        assert!(!report.warnings.is_empty());
+        assert!(report.warnings.is_empty());
         assert_eq!(report.currency_used.get("alt"), Some(&1));
+        // Only the pre-apply stack read is needed once the item text changed.
+        assert_eq!(game.currency_reads, vec![Currency::Alt]);
     }
 
     #[test]
-    fn warns_when_count_is_unchanged_but_item_changed() {
+    fn unchanged_count_with_changed_item_skips_currency_read() {
         let data = data();
         let mut game = MockGame::new(no_life(), vec![with_life()], currencies(100));
         game.currency_drop = 0;
         let report = session(&data, &mut game).run().unwrap();
         assert!(report.success);
-        assert!(!report.warnings.is_empty());
+        assert!(report.warnings.is_empty());
+        assert_eq!(game.currency_reads, vec![Currency::Alt]);
     }
 
     #[test]

@@ -1514,6 +1514,11 @@ fn craft_run(args: CraftRunArgs<'_>) -> Result<()> {
     io.validate_item_anchor(&used_currencies)
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     if !args.dry_run {
+        // Focus before the guard monitor parks the cursor and captures the
+        // initial guard; otherwise another window can cover the captured area.
+        io.game
+            .focus()
+            .context("bringing Path of Exile to the foreground")?;
         io.start_guard_monitor()
             .map_err(|error| anyhow::anyhow!("panel guard: {error}"))?;
     }

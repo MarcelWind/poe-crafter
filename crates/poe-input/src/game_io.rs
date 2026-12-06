@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::result::Result;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,7 +12,7 @@ use crate::vision::{
     best_match, find_match_in_region, match_best_of, CapturedImage, GrayImage, MatchParams,
     MatchResult, VisionError,
 };
-use crate::win32::{InputError, Win32Game};
+use crate::win32::{global_cursor_position, neutral_point, InputError, Win32Game};
 
 const TAB_SCROLL_STEP: i32 = 120;
 const MAX_TAB_SCROLL_STEPS: usize = 5;
@@ -20,6 +20,9 @@ const TAB_CLICK_ATTEMPTS: usize = 3;
 const TAB_SETTLE: u64 = 250;
 const GUARD_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 const GUARD_MONITOR_TICK: Duration = Duration::from_millis(100);
+// Fail closed if a session action keeps the cursor busy for longer than this
+// without a fresh guard sample.
+const GUARD_MAX_AGE: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 struct LoadedGuard {
@@ -31,6 +34,45 @@ struct LoadedGuard {
 struct GuardStatus {
     ok: AtomicBool,
     error: Mutex<Option<String>>,
+    last_ok: Mutex<Option<Instant>>,
+}
+
+/// Tracks whether the session is currently driving the cursor. The guard
+/// monitor samples only while this is idle so a capture cannot race an action
+/// (or include transient hover UI).
+struct Activity {
+    depth: AtomicUsize,
+    epoch: AtomicU64,
+}
+
+impl Activity {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            depth: AtomicUsize::new(0),
+            epoch: AtomicU64::new(0),
+        })
+    }
+
+    fn is_idle(&self) -> bool {
+        self.depth.load(Ordering::Acquire) == 0
+    }
+}
+
+struct ActionGuard(Arc<Activity>);
+
+impl ActionGuard {
+    fn new(activity: &Arc<Activity>) -> Self {
+        activity.depth.fetch_add(1, Ordering::AcqRel);
+        activity.epoch.fetch_add(1, Ordering::AcqRel);
+        Self(activity.clone())
+    }
+}
+
+impl Drop for ActionGuard {
+    fn drop(&mut self) {
+        self.0.epoch.fetch_add(1, Ordering::AcqRel);
+        self.0.depth.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct GuardMonitor {
@@ -143,6 +185,7 @@ pub struct Win32GameIo {
     diagnostics_dir: PathBuf,
     verified_source: Option<(Currency, u32, Instant)>,
     guard_monitor: Option<GuardMonitor>,
+    activity: Arc<Activity>,
 }
 
 impl Win32GameIo {
@@ -160,6 +203,7 @@ impl Win32GameIo {
             diagnostics_dir: PathBuf::from("logs"),
             verified_source: None,
             guard_monitor: None,
+            activity: Activity::new(),
         })
     }
 
@@ -187,15 +231,27 @@ impl Win32GameIo {
         let status = Arc::new(GuardStatus {
             ok: AtomicBool::new(false),
             error: Mutex::new(None),
+            last_ok: Mutex::new(None),
         });
+        // The start hotkey captures the item while it is hovered, so an item
+        // tooltip is usually up at this point. Clear it before the initial
+        // guard capture, otherwise the tooltip is matched against the stash
+        // chrome and the session aborts before its first action.
+        self.game
+            .park_for_capture()
+            .map_err(|error| error.to_string())?;
         check_guard(&self.game, &guard, &self.diagnostics_dir)?;
         status.ok.store(true, Ordering::Relaxed);
+        if let Ok(mut last_ok) = status.last_ok.lock() {
+            *last_ok = Some(Instant::now());
+        }
 
         let stop = Arc::new(AtomicBool::new(false));
         let game_title = self.calibration.game_title.clone();
         let diagnostics_dir = self.diagnostics_dir.clone();
         let thread_status = status.clone();
         let thread_stop = stop.clone();
+        let thread_activity = self.activity.clone();
         let handle = thread::spawn(move || {
             let game = match Win32Game::find(&game_title) {
                 Ok(game) => game,
@@ -213,9 +269,30 @@ impl Win32GameIo {
                     let remaining = next.saturating_duration_since(Instant::now());
                     thread::sleep(remaining.min(GUARD_MONITOR_TICK));
                 }
-                match check_guard(&game, &guard, &diagnostics_dir) {
+                // Only sample while the session is idle and the cursor is
+                // parked in the game world. During a session action the cursor
+                // hovers the item, a currency slot, or the tab strip, and the
+                // captured region can contain an item tooltip or a shifted
+                // stash grid. Those are transient UI, not a closed panel, so
+                // retry shortly instead.
+                if !thread_activity.is_idle() || !cursor_is_parked(&game) {
+                    next = Instant::now() + GUARD_MONITOR_TICK;
+                    continue;
+                }
+                let epoch = thread_activity.epoch.load(Ordering::Acquire);
+                let result = check_guard(&game, &guard, &diagnostics_dir);
+                if thread_activity.epoch.load(Ordering::Acquire) != epoch {
+                    // An action started (or finished) during the capture, so
+                    // the sample may contain transient hover UI. Discard it.
+                    next = Instant::now() + GUARD_MONITOR_TICK;
+                    continue;
+                }
+                match result {
                     Ok(()) => {
                         thread_status.ok.store(true, Ordering::Relaxed);
+                        if let Ok(mut last_ok) = thread_status.last_ok.lock() {
+                            *last_ok = Some(Instant::now());
+                        }
                         if let Ok(mut error) = thread_status.error.lock() {
                             *error = None;
                         }
@@ -236,10 +313,45 @@ impl Win32GameIo {
         Ok(())
     }
 
+    /// Park, capture, and match the image guard synchronously. Used by the
+    /// synchronous preflight path when the monitor sample is stale or failed.
+    fn verify_guard(&mut self, guard: &LoadedGuard) -> Result<(), String> {
+        let _activity = ActionGuard::new(&self.activity);
+        self.game
+            .park_for_capture()
+            .map_err(|error| error.to_string())?;
+        let (_, image, _, _) = self
+            .capture_region(guard.region, guard.params.search_px)
+            .map_err(|error| error.to_string())?;
+        let candidate = image.to_gray().prepared();
+        match best_match(&candidate, &guard.template, &guard.params) {
+            Some(result) if result.score >= guard.params.threshold => Ok(()),
+            Some(result) => {
+                self.save_vision_failure(&image, "guard", Some(result.score));
+                Err(format!(
+                    "panel guard score {:.3} is below {:.3}; is the stash/inventory open?",
+                    result.score, guard.params.threshold
+                ))
+            }
+            None => {
+                self.save_vision_failure(&image, "guard", None);
+                Err(
+                    "panel guard could not be matched; check the guard template and client size"
+                        .to_string(),
+                )
+            }
+        }
+    }
+
     /// Capture the live guard and selected tab without clicking. Used by the
     /// UI test button.
     pub fn test_vision(&mut self) -> Result<String, String> {
         let mut out = String::new();
+        if self.vision.guard.is_some() || self.vision.has_tabs() {
+            self.game
+                .park_for_capture()
+                .map_err(|error| error.to_string())?;
+        }
         if let Some(guard) = &self.vision.guard {
             let (_, image, client_width, client_height) = self
                 .capture_region(guard.region, guard.params.search_px)
@@ -451,11 +563,19 @@ impl Win32GameIo {
         tab_index: u32,
         strip_filter: Option<usize>,
     ) -> Result<bool, IoError> {
+        // Locate the tab with the strip collapsed, as it was calibrated. A
+        // strip left expanded by an earlier hover shifts the header row, so
+        // wait for the collapse before capturing.
+        self.game.park_for_capture().map_err(map_input)?;
         let Some((point, _)) = self.find_tab(tab_index, strip_filter)? else {
             return Ok(false);
         };
         self.check_action_gate()?;
         self.game.click_point(point, true).map_err(map_input)?;
+        // Hovering the clicked tab expands the strip and shifts the whole
+        // stash grid down. Park so the selected-tab check and the following
+        // currency read use the calibrated, non-hovered layout.
+        self.game.park_for_capture().map_err(map_input)?;
         for _ in 0..TAB_CLICK_ATTEMPTS {
             self.sleep(TAB_SETTLE);
             if self.current_selected_tab()? == Some(tab_index) {
@@ -585,41 +705,54 @@ impl GameIo for Win32GameIo {
     }
 
     fn preflight(&mut self) -> Result<(), IoError> {
-        if let Some(monitor) = &self.guard_monitor {
-            if monitor.status.ok.load(Ordering::Relaxed) {
+        if self.guard_monitor.is_some() {
+            let fresh_ok = self.guard_monitor.as_ref().is_some_and(|monitor| {
+                monitor.status.ok.load(Ordering::Relaxed)
+                    && monitor
+                        .status
+                        .last_ok
+                        .lock()
+                        .ok()
+                        .and_then(|last_ok| *last_ok)
+                        .is_some_and(|at| at.elapsed() <= GUARD_MAX_AGE)
+            });
+            if fresh_ok {
                 return Ok(());
             }
-            let error = monitor
-                .status
-                .error
-                .lock()
-                .ok()
-                .and_then(|error| error.clone())
-                .unwrap_or_else(|| "panel guard failed".to_string());
-            return Err(IoError::Preflight(error));
-        }
-        if let Some(guard) = &self.vision.guard {
-            let (_, image, _, _) = self.capture_region(guard.region, guard.params.search_px)?;
-            let candidate = image.to_gray().prepared();
-            let result = best_match(&candidate, &guard.template, &guard.params);
-            match result {
-                Some(result) if result.score >= guard.params.threshold => Ok(()),
-                Some(result) => {
-                    self.save_vision_failure(&image, "guard", Some(result.score));
-                    Err(IoError::Preflight(format!(
-                        "panel guard score {:.3} is below {:.3}; is the stash/inventory open?",
-                        result.score, guard.params.threshold
-                    )))
-                }
-                None => {
-                    self.save_vision_failure(&image, "guard", None);
-                    Err(IoError::Preflight(
-                        "panel guard could not be matched; check the guard template and client size"
-                            .to_string(),
-                    ))
+            // The background sample is stale or reported a failure. Re-check
+            // synchronously on the session thread (which can park the cursor)
+            // instead of trusting an old cached result.
+            let Some(guard) = self.vision.guard.clone() else {
+                return Err(IoError::Preflight(
+                    "panel guard has not been checked recently".to_string(),
+                ));
+            };
+            let result = self.verify_guard(&guard);
+            if let Some(monitor) = self.guard_monitor.as_ref() {
+                match &result {
+                    Ok(()) => {
+                        monitor.status.ok.store(true, Ordering::Relaxed);
+                        if let Ok(mut last_ok) = monitor.status.last_ok.lock() {
+                            *last_ok = Some(Instant::now());
+                        }
+                        if let Ok(mut error) = monitor.status.error.lock() {
+                            *error = None;
+                        }
+                    }
+                    Err(message) => set_guard_failure(&monitor.status, message.clone()),
                 }
             }
+            return result.map_err(IoError::Preflight);
+        }
+        if let Some(guard) = self.vision.guard.clone() {
+            // Drop any item tooltip or expanded tab strip before matching.
+            self.verify_guard(&guard).map_err(IoError::Preflight)
         } else if let Some(guard) = self.calibration.panel {
+            // The legacy guard is a single pixel probe, so only clear hover;
+            // the full capture settle is unnecessary on this hot path.
+            self.game
+                .clear_hover()
+                .map_err(|error| IoError::Preflight(error.to_string()))?;
             self.game.verify_panel(guard).map_err(map_input)
         } else {
             Ok(())
@@ -627,6 +760,7 @@ impl GameIo for Win32GameIo {
     }
 
     fn prepare_source(&mut self, currency: Currency) -> Result<(), IoError> {
+        let _activity = ActionGuard::new(&self.activity);
         let (point, Some(tab_index)) = self.currency_source(currency)? else {
             return Ok(());
         };
@@ -651,11 +785,13 @@ impl GameIo for Win32GameIo {
     }
 
     fn read_item(&mut self) -> Result<String, IoError> {
+        let _activity = ActionGuard::new(&self.activity);
         let item = self.item_point()?;
         self.game.read_item(item).map_err(map_input)
     }
 
     fn read_currency(&mut self, currency: Currency) -> Result<u32, IoError> {
+        let _activity = ActionGuard::new(&self.activity);
         if let Some((cached_currency, count, at)) = self.verified_source.take() {
             if cached_currency == currency && at.elapsed() <= Duration::from_millis(500) {
                 return Ok(count);
@@ -666,6 +802,7 @@ impl GameIo for Win32GameIo {
     }
 
     fn apply_currency(&mut self, currency: Currency) -> Result<(), IoError> {
+        let _activity = ActionGuard::new(&self.activity);
         self.verified_source = None;
         self.preflight()?;
         let (point, _) = self.currency_source(currency)?;
@@ -674,6 +811,7 @@ impl GameIo for Win32GameIo {
     }
 
     fn begin_currency(&mut self, currency: Currency) -> Result<(), IoError> {
+        let _activity = ActionGuard::new(&self.activity);
         self.verified_source = None;
         self.preflight()?;
         let (point, _) = self.currency_source(currency)?;
@@ -681,6 +819,7 @@ impl GameIo for Win32GameIo {
     }
 
     fn use_currency(&mut self) -> Result<(), IoError> {
+        let _activity = ActionGuard::new(&self.activity);
         self.verified_source = None;
         self.preflight()?;
         let item = self.item_point()?;
@@ -688,8 +827,19 @@ impl GameIo for Win32GameIo {
     }
 
     fn end_currency(&mut self) -> Result<(), IoError> {
+        let _activity = ActionGuard::new(&self.activity);
         self.verified_source = None;
         self.game.end_hold().map_err(map_input)
+    }
+
+    fn finish_success(&mut self) {
+        // Stop background sampling first; otherwise it keeps retrying to find
+        // a parked cursor while the pointer rests on the item.
+        let _ = self.guard_monitor.take();
+        // Leave the cursor on the crafted item for a friendlier finish.
+        if let Ok(item) = self.item_point() {
+            let _ = self.game.rest_on_item(item);
+        }
     }
 
     fn sleep(&mut self, millis: u64) {
@@ -725,6 +875,26 @@ fn pad_region(region: NormRect, pad_px: u32, client_width: i32, client_height: i
     let right = (region.x + region.w + pad_x).min(1.0);
     let bottom = (region.y + region.h + pad_y).min(1.0);
     NormRect::new(x, y, (right - x).max(0.0001), (bottom - y).max(0.0001))
+}
+
+/// True when the cursor sits on the neutral park point for the current client
+/// area. The session parks there after every action and read, so a capture
+/// from any other position would include transient hover UI (item tooltips or
+/// an expanded stash tab strip).
+fn cursor_is_parked(game: &Win32Game) -> bool {
+    let Ok(info) = game.window_info() else {
+        return false;
+    };
+    let Ok((x, y)) = global_cursor_position() else {
+        return false;
+    };
+    let (parked_x, parked_y) = neutral_point().to_screen(
+        info.origin_x,
+        info.origin_y,
+        info.client_width,
+        info.client_height,
+    );
+    (x - parked_x).abs() <= 2 && (y - parked_y).abs() <= 2
 }
 
 fn check_guard(
@@ -822,6 +992,7 @@ mod tests {
         let status = GuardStatus {
             ok: AtomicBool::new(true),
             error: Mutex::new(None),
+            last_ok: Mutex::new(None),
         };
         set_guard_failure(&status, "panel closed".to_string());
         assert!(!status.ok.load(Ordering::Relaxed));

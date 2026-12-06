@@ -38,7 +38,20 @@ const POST_CLICK_SETTLE: Duration = Duration::from_millis(150);
 const KEY_SETTLE: Duration = Duration::from_millis(5);
 const CLIPBOARD_POLL: Duration = Duration::from_millis(20);
 const HOLD_SETTLE: Duration = Duration::from_millis(80);
+// Time allowed for a stale tooltip to close after the cursor leaves it, before
+// the cursor is moved onto a different slot.
+const HOVER_CLEAR_SETTLE: Duration = Duration::from_millis(60);
+// Longer settle for screen captures: hovering a stash tab expands the strip
+// (shifting the whole grid) and item tooltips fade out over a few frames.
+const CAPTURE_CLEAR_SETTLE: Duration = Duration::from_millis(300);
 const COPY_KEYS: [i32; 2] = [VK_CONTROL, 'C' as i32];
+
+/// Neutral client point used to dismiss hover-only UI. Hovering an item in the
+/// stash opens an interactive tooltip that can cover currency slots or the
+/// guard region; parking in the game world clears it.
+pub fn neutral_point() -> NormPoint {
+    NormPoint::new(0.5, 0.5)
+}
 
 #[derive(Debug, Error)]
 pub enum InputError {
@@ -271,6 +284,56 @@ impl Win32Game {
         self.move_to(point)
     }
 
+    /// Park the cursor in the game world to dismiss hover-only UI. Requires the
+    /// game to be foreground so an error path can never move the system pointer
+    /// while another application is active.
+    pub fn clear_hover(&mut self) -> Result<(), InputError> {
+        self.require_foreground()?;
+        self.move_to(neutral_point())
+    }
+
+    /// Dismiss hover-only UI and give the game time to finish hiding it before
+    /// a screenshot or template match. The settle is skipped when the cursor
+    /// was already parked, so idle captures do not pay it repeatedly.
+    pub fn park_for_capture(&mut self) -> Result<(), InputError> {
+        let (width, height, origin_x, origin_y) = self.client_rect()?;
+        let (neutral_x, neutral_y) = neutral_point().to_screen(origin_x, origin_y, width, height);
+        let current = cursor_pos()?;
+        let moved = current.x != neutral_x || current.y != neutral_y;
+        self.clear_hover()?;
+        if moved {
+            sleep(CAPTURE_CLEAR_SETTLE);
+        }
+        Ok(())
+    }
+
+    /// Move the cursor onto the item and leave it there. Used after a
+    /// successful session so the pointer does not end parked mid-screen.
+    pub fn rest_on_item(&mut self, point: NormPoint) -> Result<(), InputError> {
+        self.require_foreground()?;
+        self.move_to(point)
+    }
+
+    /// Hover `point`, routing through the neutral point when the cursor is
+    /// currently elsewhere. PoE item tooltips are interactive: moving straight
+    /// from a hovered item to a slot covered by its tooltip keeps the item
+    /// hovered, so Ctrl+C would copy the item instead of that slot's currency.
+    fn hover_at(&mut self, point: NormPoint) -> Result<(), InputError> {
+        self.require_foreground()?;
+        let (width, height, origin_x, origin_y) = self.client_rect()?;
+        let (target_x, target_y) = point.to_screen(origin_x, origin_y, width, height);
+        let (neutral_x, neutral_y) = neutral_point().to_screen(origin_x, origin_y, width, height);
+        let current = cursor_pos()?;
+        if current.x == target_x && current.y == target_y {
+            return Ok(());
+        }
+        if current.x != neutral_x || current.y != neutral_y {
+            self.move_to(neutral_point())?;
+            sleep(HOVER_CLEAR_SETTLE);
+        }
+        self.move_to(point)
+    }
+
     /// Move, click once, and settle. Used for tab-strip selection.
     pub fn click_point(&mut self, point: NormPoint, left: bool) -> Result<(), InputError> {
         self.require_foreground()?;
@@ -361,14 +424,16 @@ impl Win32Game {
 
     pub fn read_item(&mut self, point: NormPoint) -> Result<String, InputError> {
         self.require_foreground()?;
-        let original = cursor_pos()?;
         let result = self.read_item_at(point);
-        let _ = set_cursor(original.x, original.y);
+        // Leave the cursor parked rather than back on the item: a lingering
+        // item tooltip would otherwise cover the guard region until the next
+        // action moves the cursor.
+        let _ = self.clear_hover();
         result
     }
 
     fn read_item_at(&mut self, point: NormPoint) -> Result<String, InputError> {
-        self.move_to(point)?;
+        self.hover_at(point)?;
         self.require_foreground()?;
 
         // Advanced Mod Descriptions is enabled, so the game's Ctrl+C copy
@@ -380,14 +445,16 @@ impl Win32Game {
 
     pub fn read_currency(&mut self, point: NormPoint) -> Result<StackRead, InputError> {
         self.require_foreground()?;
-        let original = cursor_pos()?;
         let result = self.read_currency_at(point);
-        let _ = set_cursor(original.x, original.y);
+        let _ = self.clear_hover();
         result
     }
 
     fn read_currency_at(&mut self, point: NormPoint) -> Result<StackRead, InputError> {
-        self.move_to(point)?;
+        // The cursor often arrives here straight from the item anchor. Route
+        // through the neutral point so an item tooltip that covers this slot
+        // cannot keep the item hovered (which would copy the item text).
+        self.hover_at(point)?;
         self.require_foreground()?;
         self.clear_clipboard()?;
         self.send_key_combo(&COPY_KEYS)?;
@@ -421,7 +488,7 @@ impl Win32Game {
 
     pub fn begin_hold(&mut self, currency_point: NormPoint) -> Result<(), InputError> {
         self.require_foreground()?;
-        self.move_to(currency_point)?;
+        self.hover_at(currency_point)?;
         sleep(CLICK_SETTLE);
         self.mouse_click(false)?;
         sleep(HOLD_SETTLE);
@@ -431,21 +498,29 @@ impl Win32Game {
             let _ = send_key(VK_SHIFT as u32, true);
             return Err(InputError::Cancelled);
         }
+        // The stack is attached to the cursor; parking only moves it and keeps
+        // any tooltip off the stash panel while the next action is prepared.
+        let _ = self.clear_hover();
         Ok(())
     }
 
     pub fn use_held(&mut self, item_point: NormPoint) -> Result<(), InputError> {
         self.require_foreground()?;
+        // Shift keeps a stack attached to the cursor, so no item tooltip can be
+        // covering the item point; move directly instead of paying the neutral
+        // detour.
         self.move_to(item_point)?;
         self.wait_between_actions();
         self.mouse_click(true)?;
         sleep(self.post_click_settle);
+        let _ = self.clear_hover();
         Ok(())
     }
 
     pub fn end_hold(&mut self) -> Result<(), InputError> {
         send_key(VK_SHIFT as u32, true)?;
         sleep(HOLD_SETTLE);
+        let _ = self.clear_hover();
         Ok(())
     }
 
@@ -455,9 +530,8 @@ impl Win32Game {
         item_point: NormPoint,
     ) -> Result<(), InputError> {
         self.require_foreground()?;
-        let original = cursor_pos()?;
         let result = self.apply_currency_steps(currency_point, item_point);
-        let _ = set_cursor(original.x, original.y);
+        let _ = self.clear_hover();
         result
     }
 
@@ -466,7 +540,7 @@ impl Win32Game {
         currency_point: NormPoint,
         item_point: NormPoint,
     ) -> Result<(), InputError> {
-        self.move_to(currency_point)?;
+        self.hover_at(currency_point)?;
         sleep(CLICK_SETTLE);
         self.mouse_click(false)?;
         self.wait_between_actions();
@@ -474,6 +548,10 @@ impl Win32Game {
             return Err(InputError::Cancelled);
         }
 
+        self.require_foreground()?;
+        // The right-clicked stack is attached to the cursor, so its tooltip
+        // cannot hide the item point; move directly to avoid the neutral
+        // detour on the no-hold path.
         self.move_to(item_point)?;
         sleep(MOVE_SETTLE);
         self.mouse_click(true)?;

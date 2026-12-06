@@ -7017,7 +7017,6 @@ mod tests {
             currency: Some(Currency::Alt),
             evaluation: None,
             elapsed_seconds: 48.5,
-            warning: None,
             primary: true,
             accepted: false,
         };
