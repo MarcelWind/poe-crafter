@@ -524,6 +524,36 @@ impl Pool {
                 });
             }
         }
+        for check in &requirement.value_checks {
+            if check.min_value > 0.0 {
+                let reachable = matching.iter().any(|entry| {
+                    value_reachable(
+                        entry,
+                        check.value_index,
+                        Some(check.min_value),
+                        check.value_average,
+                    )
+                });
+                if !reachable {
+                    let check_label = check
+                        .label
+                        .clone()
+                        .unwrap_or_else(|| format!("value {}", check.value_index + 1));
+                    let reason = if check.value_average {
+                        format!(
+                            "cannot roll {check_label} averaging at least {}",
+                            check.min_value
+                        )
+                    } else {
+                        format!("cannot roll {check_label} of at least {}", check.min_value)
+                    };
+                    return Err(PoolError::ImpossibleRequirement {
+                        label: label.to_string(),
+                        reason,
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1354,7 +1384,7 @@ impl PoolMod {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{AugmentMode, Goal, Influence, Method, Strategy};
+    use crate::plan::{AugmentMode, Goal, Influence, Method, Strategy, ValueCheck};
     use crate::state::{CraftRarity, ItemState};
     use poe_data::{BaseItem, DataVersion, ModDomain, ModType, PobData};
 
@@ -1723,6 +1753,28 @@ mod tests {
         assert_eq!(
             error,
             "step \"Alt spam\": required prefix mod \"HighLife\": requires item level 95 (current item level 5)"
+        );
+    }
+
+    #[test]
+    fn validation_message_explains_combined_value_check() {
+        let mut plan = plan();
+        plan.goal.required[0].slot = Slot::Prefix;
+        plan.goal.required[0].group = Some("Life".to_string());
+        plan.goal.required[0].value_checks = vec![ValueCheck {
+            value_index: 0,
+            min_value: 1_000.0,
+            label: Some("Life".to_string()),
+            ..ValueCheck::default()
+        }];
+        let pool = Pool::from_spec(&data(), &plan.base).unwrap();
+        let error = pool
+            .validate_goal(&plan.goal, (3, 3), Some("Alt spam"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "step \"Alt spam\": required prefix mod \"Life\": cannot roll Life of at least 1000"
         );
     }
 

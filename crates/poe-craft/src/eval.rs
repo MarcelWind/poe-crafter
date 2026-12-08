@@ -85,14 +85,18 @@ pub fn evaluate(goal: &Goal, state: &ItemState) -> GoalEvaluation {
     }
 }
 
-fn requirement_value(requirement: &Requirement, entry: &StateMod) -> Option<f64> {
-    if requirement.value_average {
-        let first = entry.value(requirement.value_index)?;
-        let second = entry.value(requirement.value_index + 1)?;
+fn value_at(entry: &StateMod, value_index: usize, average: bool) -> Option<f64> {
+    if average {
+        let first = entry.value(value_index)?;
+        let second = entry.value(value_index + 1)?;
         Some((first + second) / 2.0)
     } else {
-        entry.value(requirement.value_index)
+        entry.value(value_index)
     }
+}
+
+fn requirement_value(requirement: &Requirement, entry: &StateMod) -> Option<f64> {
+    value_at(entry, requirement.value_index, requirement.value_average)
 }
 
 pub fn requirement_matches(requirement: &Requirement, entry: &StateMod) -> bool {
@@ -125,6 +129,22 @@ pub fn requirement_matches(requirement: &Requirement, entry: &StateMod) -> bool 
             .is_none_or(|value| value < min_percentile)
         {
             return false;
+        }
+    }
+    for check in &requirement.value_checks {
+        if check.min_value > 0.0
+            && value_at(entry, check.value_index, check.value_average)
+                .is_none_or(|value| value < check.min_value)
+        {
+            return false;
+        }
+        if let Some(min_percentile) = check.min_percentile {
+            if entry
+                .percentile(check.value_index)
+                .is_none_or(|value| value < min_percentile)
+            {
+                return false;
+            }
         }
     }
     true
@@ -277,7 +297,7 @@ impl<'a> Search<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{Goal, Requirement, Slot};
+    use crate::plan::{Goal, Requirement, Slot, ValueCheck};
     use crate::state::{CraftRarity, ItemState, StateMod};
 
     fn entry(group: &str, slot: Slot, tier: u32, value: f64) -> StateMod {
@@ -313,6 +333,7 @@ mod tests {
                 min_percentile: None,
                 value_index: 0,
                 value_average: false,
+                value_checks: vec![],
                 weight: 1,
                 label: None,
             }],
@@ -393,6 +414,39 @@ mod tests {
             ..requirement
         };
         assert!(!requirement_matches(&higher, &mod_entry));
+    }
+
+    #[test]
+    fn value_checks_require_all_combined_values() {
+        let requirement = Requirement {
+            slot: Slot::Prefix,
+            group: Some("LocalBaseArmourAndLife".to_string()),
+            value_checks: vec![
+                ValueCheck {
+                    value_index: 0,
+                    min_value: 100.0,
+                    ..ValueCheck::default()
+                },
+                ValueCheck {
+                    value_index: 1,
+                    min_value: 50.0,
+                    ..ValueCheck::default()
+                },
+            ],
+            ..Requirement::default()
+        };
+        let make = |values: Vec<f64>| StateMod {
+            slot: Slot::Prefix,
+            group: "LocalBaseArmourAndLife".to_string(),
+            exclusive_groups: Vec::new(),
+            affix: String::new(),
+            tier: Some(1),
+            values,
+            percentiles: vec![1.0, 1.0],
+        };
+        assert!(requirement_matches(&requirement, &make(vec![120.0, 60.0])));
+        assert!(!requirement_matches(&requirement, &make(vec![90.0, 60.0])));
+        assert!(!requirement_matches(&requirement, &make(vec![120.0, 40.0])));
     }
 
     #[test]

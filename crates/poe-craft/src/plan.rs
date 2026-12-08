@@ -88,9 +88,26 @@ pub struct Requirement {
     pub value_index: usize,
     #[serde(default, skip_serializing_if = "is_false")]
     pub value_average: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_checks: Vec<ValueCheck>,
     #[serde(default = "default_weight")]
     pub weight: i32,
     #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ValueCheck {
+    #[serde(default)]
+    pub value_index: usize,
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub min_value: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_percentile: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub value_average: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
 }
 
@@ -202,6 +219,7 @@ impl Default for Requirement {
             min_percentile: None,
             value_index: 0,
             value_average: false,
+            value_checks: Vec::new(),
             weight: default_weight(),
             label: None,
         }
@@ -214,6 +232,10 @@ fn default_weight() -> i32 {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
 }
 
 fn default_max_attempts() -> u32 {
@@ -526,6 +548,42 @@ fn validate_requirement(requirement: &Requirement, label: &str, errors: &mut Vec
     if requirement.value_average && requirement.min_value.is_none() {
         errors.push(format!("{label}.value_average requires min_value"));
     }
+    let mut seen_value_indices = Vec::new();
+    if requirement.min_value.is_some() || requirement.min_percentile.is_some() {
+        seen_value_indices.push(requirement.value_index);
+    }
+    for check in &requirement.value_checks {
+        let check_label = check
+            .label
+            .clone()
+            .unwrap_or_else(|| format!("value {}", check.value_index + 1));
+        if !check.min_value.is_finite() {
+            errors.push(format!("{label}.{check_label}.min_value must be finite"));
+        }
+        if check.min_value < 0.0 {
+            errors.push(format!("{label}.{check_label}.min_value must be >= 0"));
+        }
+        if let Some(percentile) = check.min_percentile {
+            if !(0.0..=1.0).contains(&percentile) {
+                errors.push(format!(
+                    "{label}.{check_label}.min_percentile must be in 0..=1"
+                ));
+            }
+        }
+        if check.value_average && check.min_value <= 0.0 {
+            errors.push(format!(
+                "{label}.{check_label}.value_average requires a positive min_value"
+            ));
+        }
+        if seen_value_indices.contains(&check.value_index) {
+            errors.push(format!(
+                "{label}.{check_label} duplicates value index {}",
+                check.value_index
+            ));
+        } else {
+            seen_value_indices.push(check.value_index);
+        }
+    }
 }
 
 fn validate_count_pair(min: Option<u8>, max: Option<u8>, name: &str, errors: &mut Vec<String>) {
@@ -539,6 +597,72 @@ fn validate_count_pair(min: Option<u8>, max: Option<u8>, name: &str, errors: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_duplicate_value_checks() {
+        let requirement = Requirement {
+            group: Some("Test".to_string()),
+            value_checks: vec![
+                ValueCheck {
+                    value_index: 0,
+                    min_value: 1.0,
+                    ..ValueCheck::default()
+                },
+                ValueCheck {
+                    value_index: 0,
+                    min_value: 2.0,
+                    ..ValueCheck::default()
+                },
+            ],
+            ..Requirement::default()
+        };
+        let mut errors = Vec::new();
+        validate_requirement(&requirement, "required[0]", &mut errors);
+        assert!(errors
+            .iter()
+            .any(|error| error.contains("duplicates value index 0")));
+    }
+
+    #[test]
+    fn parses_and_serializes_value_checks() {
+        let source = r#"
+schema = 1
+name = "boots"
+
+[base]
+base_names = ["Sorcerer Boots"]
+item_level = 86
+
+[goal]
+min_prefixes = 1
+
+[[goal.required]]
+slot = "prefix"
+group = "IncreasedLife"
+
+[[goal.required.value_checks]]
+value_index = 0
+min_value = 80.0
+label = "Life"
+
+[[goal.required.value_checks]]
+value_index = 1
+min_value = 30.0
+label = "Armour"
+
+[strategy]
+method = "alt_aug_regal"
+regal_when_score = 1
+"#;
+        let plan = Plan::from_toml(source).unwrap();
+        assert_eq!(plan.goal.required[0].value_checks.len(), 2);
+        let encoded = toml::to_string(&plan).unwrap();
+        let decoded = Plan::from_toml(&encoded).unwrap();
+        assert_eq!(
+            decoded.goal.required[0].value_checks,
+            plan.goal.required[0].value_checks
+        );
+    }
 
     #[test]
     fn parses_valid_plan() {

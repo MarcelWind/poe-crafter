@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::build::{BuildPlan, StepAction};
 use crate::conflict::mods_conflict;
-use crate::plan::{Requirement, StartRarity};
+use crate::plan::{Requirement, StartRarity, ValueCheck};
 use crate::pool::{Pool, PoolMod};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -249,22 +249,24 @@ fn value_interval(entry: &PoolMod, value_index: usize) -> Option<(f64, f64)> {
     None
 }
 
-fn tier_success_fraction(entry: &PoolMod, requirement: &Requirement) -> f64 {
-    if requirement.min_tier.is_some_and(|tier| entry.tier > tier) {
-        return 0.0;
-    }
-    if requirement.value_average {
-        let Some((first_min, first_max)) = value_interval(entry, requirement.value_index) else {
+fn single_value_probability(
+    entry: &PoolMod,
+    value_index: usize,
+    min_value: Option<f64>,
+    min_percentile: Option<f64>,
+    average: bool,
+) -> f64 {
+    if average {
+        let Some((first_min, first_max)) = value_interval(entry, value_index) else {
             return 0.0;
         };
-        let Some((second_min, second_max)) = value_interval(entry, requirement.value_index + 1)
-        else {
+        let Some((second_min, second_max)) = value_interval(entry, value_index + 1) else {
             return 0.0;
         };
         let min_avg = (first_min + second_min) / 2.0;
         let max_avg = (first_max + second_max) / 2.0;
         let mut threshold = min_avg;
-        if let Some(min_value) = requirement.min_value {
+        if let Some(min_value) = min_value {
             threshold = threshold.max(min_value);
         }
         let value_probability = if max_avg <= min_avg {
@@ -276,7 +278,7 @@ fn tier_success_fraction(entry: &PoolMod, requirement: &Requirement) -> f64 {
         } else {
             ((max_avg - threshold) / (max_avg - min_avg)).clamp(0.0, 1.0)
         };
-        let percentile_probability = match requirement.min_percentile {
+        let percentile_probability = match min_percentile {
             None => 1.0,
             Some(percentile) if first_max <= first_min => {
                 if 0.5 >= percentile {
@@ -292,18 +294,18 @@ fn tier_success_fraction(entry: &PoolMod, requirement: &Requirement) -> f64 {
     let mut index = 0usize;
     for line in &entry.stat_lines {
         for (min, max) in &line.ranges {
-            if index == requirement.value_index {
+            if index == value_index {
                 if *max <= *min {
-                    let value_ok = requirement.min_value.is_none_or(|value| *max >= value);
+                    let value_ok = min_value.is_none_or(|value| *max >= value);
                     // Fixed ranges always roll percentile 0.5 (see Pool::percentile).
-                    let percentile_ok = requirement.min_percentile.is_none_or(|value| 0.5 >= value);
+                    let percentile_ok = min_percentile.is_none_or(|value| 0.5 >= value);
                     return if value_ok && percentile_ok { 1.0 } else { 0.0 };
                 }
                 let mut threshold = *min;
-                if let Some(min_value) = requirement.min_value {
+                if let Some(min_value) = min_value {
                     threshold = threshold.max(min_value);
                 }
-                if let Some(percentile) = requirement.min_percentile {
+                if let Some(percentile) = min_percentile {
                     threshold = threshold.max(min + (max - min) * percentile);
                 }
                 return ((max - threshold) / (max - min)).clamp(0.0, 1.0);
@@ -311,17 +313,48 @@ fn tier_success_fraction(entry: &PoolMod, requirement: &Requirement) -> f64 {
             index += 1;
         }
         for flat in &line.flat {
-            if index == requirement.value_index {
-                let value_ok = requirement.min_value.is_none_or(|value| *flat >= value);
-                let percentile_ok = requirement
-                    .min_percentile
-                    .is_none_or(|percentile| 1.0 >= percentile);
+            if index == value_index {
+                let value_ok = min_value.is_none_or(|value| *flat >= value);
+                let percentile_ok = min_percentile.is_none_or(|percentile| 1.0 >= percentile);
                 return if value_ok && percentile_ok { 1.0 } else { 0.0 };
             }
             index += 1;
         }
     }
     0.0
+}
+
+fn value_check_probability(entry: &PoolMod, check: &ValueCheck) -> f64 {
+    if check.min_value <= 0.0 && check.min_percentile.is_none() {
+        return 1.0;
+    }
+    single_value_probability(
+        entry,
+        check.value_index,
+        (check.min_value > 0.0).then_some(check.min_value),
+        check.min_percentile,
+        check.value_average,
+    )
+}
+
+fn tier_success_fraction(entry: &PoolMod, requirement: &Requirement) -> f64 {
+    if requirement.min_tier.is_some_and(|tier| entry.tier > tier) {
+        return 0.0;
+    }
+    let mut probability = 1.0;
+    if requirement.min_value.is_some() || requirement.min_percentile.is_some() {
+        probability = single_value_probability(
+            entry,
+            requirement.value_index,
+            requirement.min_value,
+            requirement.min_percentile,
+            requirement.value_average,
+        );
+    }
+    for check in &requirement.value_checks {
+        probability *= value_check_probability(entry, check);
+    }
+    probability.clamp(0.0, 1.0)
 }
 
 fn group_hit_probability(pool: &Pool, target: &TargetStats, draws: usize) -> f64 {
@@ -427,6 +460,43 @@ mod tests {
             let expected = 1.0 / p;
             assert!((attempts - expected).abs() <= 1.0);
         }
+    }
+
+    #[test]
+    fn value_checks_multiply_probabilities() {
+        let entry = PoolMod {
+            mod_id: "Test".to_string(),
+            slot: crate::plan::Slot::Prefix,
+            group: "LocalBaseArmourAndLife".to_string(),
+            exclusive_groups: Vec::new(),
+            affix: String::new(),
+            level: 1,
+            tier: 1,
+            weight: 1.0,
+            stat_lines: vec![crate::pool::StatLine {
+                template: "# to # Armour".to_string(),
+                ranges: vec![(0.0, 10.0), (0.0, 10.0)],
+                flat: vec![],
+                unscalable: false,
+            }],
+        };
+        let requirement = Requirement {
+            group: Some("LocalBaseArmourAndLife".to_string()),
+            value_checks: vec![
+                ValueCheck {
+                    value_index: 0,
+                    min_value: 5.0,
+                    ..ValueCheck::default()
+                },
+                ValueCheck {
+                    value_index: 1,
+                    min_value: 5.0,
+                    ..ValueCheck::default()
+                },
+            ],
+            ..Requirement::default()
+        };
+        assert!((tier_success_fraction(&entry, &requirement) - 0.25).abs() < 1e-9);
     }
 
     #[test]

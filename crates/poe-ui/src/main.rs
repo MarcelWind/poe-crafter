@@ -17,7 +17,7 @@ use poe_craft::{
     is_reserved_target, is_supported_base, simulate_build_streaming, AugmentMode, BaseSpec,
     BuildOptions, BuildPlan, BuildSimLimit, BuildSimProgress, Costs, EstimateSource, Goal,
     Influence, PlanFile, PlanStep, Pool, PoolMod, Requirement, SimError, Slot, StartRarity,
-    StepAction, StepEstimate, StepTarget,
+    StepAction, StepEstimate, StepTarget, ValueCheck,
 };
 use poe_data::{load_cache, BaseItem, PobData};
 use poe_input::{
@@ -5214,7 +5214,7 @@ impl QualityMode {
     fn from_requirement(requirement: &Requirement) -> Self {
         if requirement.min_tier.is_some() {
             Self::Tier
-        } else if requirement.min_value.is_some() {
+        } else if requirement.min_value.is_some() || !requirement.value_checks.is_empty() {
             Self::Value
         } else {
             Self::Any
@@ -5236,11 +5236,13 @@ impl QualityMode {
                 requirement.min_value = None;
                 requirement.min_percentile = None;
                 requirement.value_average = false;
+                requirement.value_checks.clear();
             }
             QualityMode::Tier => {
                 requirement.min_value = None;
                 requirement.min_percentile = None;
                 requirement.value_average = false;
+                requirement.value_checks.clear();
                 if requirement.min_tier.is_none() {
                     requirement.min_tier = Some(1);
                 }
@@ -5248,7 +5250,7 @@ impl QualityMode {
             QualityMode::Value => {
                 requirement.min_tier = None;
                 requirement.min_percentile = None;
-                if requirement.min_value.is_none() {
+                if requirement.min_value.is_none() && requirement.value_checks.is_empty() {
                     requirement.min_value = Some(1.0);
                 }
             }
@@ -5451,6 +5453,7 @@ fn apply_tier_selection(requirement: &mut Requirement, selection: &ModSelection)
     requirement.min_percentile = None;
     requirement.value_index = 0;
     requirement.value_average = false;
+    requirement.value_checks.clear();
 }
 
 fn remove_duplicate_matches(
@@ -5537,22 +5540,81 @@ fn upsert_tier_selection(goal: &mut Goal, selection: &ModSelection, target_weigh
     true
 }
 
+fn compact_value_label(template: &str, ordinal: Option<usize>, index: usize) -> String {
+    let lower = template.to_ascii_lowercase();
+    let armour = lower.contains("armour");
+    let evasion = lower.contains("evasion");
+    let energy_shield = lower.contains("energy shield");
+    let mut base = if armour && evasion && energy_shield {
+        "Armour/Evasion/ES".to_string()
+    } else if armour && evasion {
+        "Armour/Evasion".to_string()
+    } else if armour && energy_shield {
+        "Armour/ES".to_string()
+    } else if evasion && energy_shield {
+        "Evasion/ES".to_string()
+    } else if energy_shield {
+        "ES".to_string()
+    } else if evasion {
+        "Evasion".to_string()
+    } else if armour {
+        "Armour".to_string()
+    } else if lower.contains("maximum life") || lower.contains(" to life") {
+        "Life".to_string()
+    } else if lower.contains("accuracy") {
+        "Accuracy".to_string()
+    } else if lower.contains("light radius") {
+        "Light Radius".to_string()
+    } else {
+        let mut text = template.trim();
+        loop {
+            let before = text;
+            for prefix in [
+                "+#% ",
+                "+# ",
+                "+% ",
+                "+ ",
+                "#% ",
+                "# ",
+                "% ",
+                "to ",
+                "increased ",
+                "adds ",
+                "add ",
+            ] {
+                if let Some(rest) = text.strip_prefix(prefix) {
+                    text = rest.trim_start();
+                }
+            }
+            if text == before {
+                break;
+            }
+        }
+        if text.is_empty() {
+            format!("Value {}", index + 1)
+        } else {
+            text.chars().take(24).collect()
+        }
+    };
+    if let Some(ordinal) = ordinal {
+        base.push_str(&format!(" [{ordinal}]"));
+    }
+    base
+}
+
 fn mod_value_options(entry: &PoolMod) -> Vec<(usize, String)> {
     let mut options = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
     let mut index = 0;
     for line in &entry.stat_lines {
         let count = line.ranges.len() + line.flat.len();
         for ordinal in 0..count {
-            let base = if line.template.trim().is_empty() {
-                format!("Value {}", index + 1)
-            } else {
-                line.template.clone()
-            };
-            let label = if count > 1 {
-                format!("{base} [{}]", ordinal + 1)
-            } else {
-                base
-            };
+            let mut label =
+                compact_value_label(&line.template, (count > 1).then_some(ordinal + 1), index);
+            if labels.iter().any(|existing| existing == &label) {
+                label = format!("{label} [{}]", index + 1);
+            }
+            labels.push(label.clone());
             options.push((index, label));
             index += 1;
         }
@@ -5629,7 +5691,9 @@ const REQ_QUALITY_WIDTH: f32 = 64.0;
 const REQ_VALUE_WIDTH: f32 = 60.0;
 const REQ_AVG_WIDTH: f32 = 30.0;
 const REQ_IDX_WIDTH: f32 = 84.0;
-const REQ_VALUE_SELECTOR_WIDTH: f32 = 150.0;
+const REQ_VALUE_FIELDS_WIDTH: f32 = 220.0;
+const REQ_VALUE_FIELD_LABEL_WIDTH: f32 = 150.0;
+const REQ_VALUE_FIELD_WIDTH: f32 = 60.0;
 const REQ_WEIGHT_LABEL_WIDTH: f32 = 80.0;
 const REQ_WEIGHT_FIELD_WIDTH: f32 = 50.0;
 
@@ -5648,9 +5712,10 @@ fn edit_goal(ui: &mut egui::Ui, goal: &mut Goal, pool: Option<&Pool>) {
         ui.label(egui::RichText::new("Weighted").strong());
         let (value_width, extra_width) = {
             let first = &goal.weighted[0];
+            let entry = matching_pool_mod(first, pool);
             (
-                requirement_value_width(first),
-                requirement_extra_width(first, matching_pool_mod(first, pool)),
+                requirement_value_width(first, entry),
+                requirement_extra_width(first, entry),
             )
         };
         ui.horizontal(|ui| {
@@ -5682,8 +5747,19 @@ fn edit_goal(ui: &mut egui::Ui, goal: &mut Goal, pool: Option<&Pool>) {
     }
 }
 
-fn requirement_value_width(requirement: &Requirement) -> f32 {
-    if QualityMode::from_requirement(requirement) == QualityMode::Any {
+fn uses_per_value_fields(requirement: &Requirement, entry: Option<&PoolMod>) -> bool {
+    let Some(entry) = entry else {
+        return false;
+    };
+    QualityMode::from_requirement(requirement) == QualityMode::Value
+        && value_behavior(entry) == ValueBehavior::Index
+        && mod_value_options(entry).len() > 1
+}
+
+fn requirement_value_width(requirement: &Requirement, entry: Option<&PoolMod>) -> f32 {
+    if QualityMode::from_requirement(requirement) == QualityMode::Any
+        || uses_per_value_fields(requirement, entry)
+    {
         0.0
     } else {
         REQ_VALUE_WIDTH
@@ -5691,24 +5767,112 @@ fn requirement_value_width(requirement: &Requirement) -> f32 {
 }
 
 fn requirement_extra_width(requirement: &Requirement, entry: Option<&PoolMod>) -> f32 {
+    if uses_per_value_fields(requirement, entry) {
+        return REQ_VALUE_FIELDS_WIDTH;
+    }
     match QualityMode::from_requirement(requirement) {
         QualityMode::Any | QualityMode::Tier => 0.0,
         QualityMode::Value => match entry.map(value_behavior).unwrap_or(ValueBehavior::Index) {
             ValueBehavior::First { .. } => 0.0,
             ValueBehavior::Average { .. } => REQ_AVG_WIDTH,
             ValueBehavior::Index => {
-                if let Some(entry) = entry {
-                    if mod_value_options(entry).len() > 1 {
-                        REQ_VALUE_SELECTOR_WIDTH
-                    } else {
-                        0.0
-                    }
+                if entry.is_some() {
+                    0.0
                 } else {
                     REQ_IDX_WIDTH
                 }
             }
         },
     }
+}
+
+fn ensure_per_value_checks(requirement: &mut Requirement, options: &[(usize, String)]) {
+    if requirement.min_value.is_some() || requirement.min_percentile.is_some() {
+        let legacy_index = requirement.value_index;
+        if !requirement
+            .value_checks
+            .iter()
+            .any(|check| check.value_index == legacy_index)
+        {
+            requirement.value_checks.push(ValueCheck {
+                value_index: legacy_index,
+                min_value: requirement.min_value.unwrap_or(0.0),
+                min_percentile: requirement.min_percentile,
+                value_average: requirement.value_average,
+                label: options
+                    .iter()
+                    .find(|(index, _)| *index == legacy_index)
+                    .map(|(_, label)| label.clone()),
+            });
+        }
+    }
+    requirement.min_value = None;
+    requirement.min_percentile = None;
+    requirement.value_average = false;
+    for (value_index, label) in options {
+        if let Some(check) = requirement
+            .value_checks
+            .iter_mut()
+            .find(|check| check.value_index == *value_index)
+        {
+            check.label = Some(label.clone());
+        } else {
+            requirement.value_checks.push(ValueCheck {
+                value_index: *value_index,
+                min_value: 0.0,
+                min_percentile: None,
+                value_average: false,
+                label: Some(label.clone()),
+            });
+        }
+    }
+    requirement
+        .value_checks
+        .retain(|check| options.iter().any(|(index, _)| *index == check.value_index));
+    requirement
+        .value_checks
+        .sort_by_key(|check| check.value_index);
+}
+
+fn per_value_fields_ui(
+    ui: &mut egui::Ui,
+    requirement: &mut Requirement,
+    options: &[(usize, String)],
+    height: f32,
+) {
+    ensure_per_value_checks(requirement, options);
+    let spacing = ui.spacing().item_spacing.y;
+    let rows = options.len();
+    let fields_height = rows as f32 * height + rows.saturating_sub(1) as f32 * spacing;
+    ui.allocate_ui_with_layout(
+        egui::vec2(REQ_VALUE_FIELDS_WIDTH, fields_height),
+        egui::Layout::top_down(egui::Align::Min),
+        |ui| {
+            for (value_index, _) in options {
+                let Some(check) = requirement
+                    .value_checks
+                    .iter_mut()
+                    .find(|check| check.value_index == *value_index)
+                else {
+                    continue;
+                };
+                let label = check.label.clone().unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [REQ_VALUE_FIELD_LABEL_WIDTH, height],
+                        egui::Label::new(label),
+                    );
+                    ui.add_sized(
+                        [REQ_VALUE_FIELD_WIDTH, height],
+                        egui::DragValue::new(&mut check.min_value)
+                            .range(0.0..=1_000_000.0)
+                            .speed(1.0),
+                    )
+                    .on_hover_text("0 means no minimum");
+                });
+            }
+        },
+    );
 }
 
 /// Pseudo-mod rows for the selected count constraints. They live in the
@@ -5744,6 +5908,7 @@ fn edit_requirement_rows(
     let mut remove = None;
     for (index, requirement) in requirements.iter_mut().enumerate() {
         let entry = matching_pool_mod(requirement, pool);
+        let options = entry.map(mod_value_options).unwrap_or_default();
         let mod_text = entry
             .map(pool_mod_text)
             .unwrap_or_else(|| requirement_identity(requirement));
@@ -5809,19 +5974,22 @@ fn edit_requirement_rows(
                         }
                     }
                     QualityMode::Value => {
-                        let bounds =
-                            pool.and_then(|pool| pool.requirement_value_bounds(requirement));
-                        let mut value = requirement.min_value.unwrap_or(1.0);
-                        let mut drag = egui::DragValue::new(&mut value).speed(1.0);
-                        if let Some((low, high)) = bounds {
-                            drag = drag
-                                .range(low..=high)
-                                // Only clamp user edits so loading a plan at a
-                                // different item level never rewrites values.
-                                .clamp_existing_to_range(false);
-                        }
-                        if ui.add_sized([REQ_VALUE_WIDTH, height], drag).changed() {
-                            requirement.min_value = Some(value);
+                        let per_value_fields = uses_per_value_fields(requirement, entry);
+                        if !per_value_fields {
+                            let bounds =
+                                pool.and_then(|pool| pool.requirement_value_bounds(requirement));
+                            let mut value = requirement.min_value.unwrap_or(1.0);
+                            let mut drag = egui::DragValue::new(&mut value).speed(1.0);
+                            if let Some((low, high)) = bounds {
+                                drag = drag
+                                    .range(low..=high)
+                                    // Only clamp user edits so loading a plan at a
+                                    // different item level never rewrites values.
+                                    .clamp_existing_to_range(false);
+                            }
+                            if ui.add_sized([REQ_VALUE_WIDTH, height], drag).changed() {
+                                requirement.min_value = Some(value);
+                            }
                         }
                         match entry.map(value_behavior).unwrap_or(ValueBehavior::Index) {
                             ValueBehavior::First { index: first } => {
@@ -5835,43 +6003,10 @@ fn edit_requirement_rows(
                             }
                             ValueBehavior::Index => {
                                 requirement.value_average = false;
-                                if let Some(entry) = entry {
-                                    let options = mod_value_options(entry);
-                                    if options.len() > 1 {
-                                        if requirement.value_index >= options.len() {
-                                            requirement.value_index = 0;
-                                        }
-                                        let selected = options
-                                            .get(requirement.value_index)
-                                            .map(|(_, label)| label.clone())
-                                            .unwrap_or_else(|| {
-                                                format!("Value {}", requirement.value_index + 1)
-                                            });
-                                        ui.allocate_ui_with_layout(
-                                            egui::vec2(REQ_VALUE_SELECTOR_WIDTH, height),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                egui::ComboBox::from_id_salt((
-                                                    weighted,
-                                                    index,
-                                                    "value_index",
-                                                ))
-                                                .selected_text(selected)
-                                                .width(REQ_VALUE_SELECTOR_WIDTH)
-                                                .show_ui(ui, |ui| {
-                                                    for (value_index, label) in &options {
-                                                        ui.selectable_value(
-                                                            &mut requirement.value_index,
-                                                            *value_index,
-                                                            label,
-                                                        );
-                                                    }
-                                                });
-                                            },
-                                        );
-                                    } else {
-                                        requirement.value_index = 0;
-                                    }
+                                if per_value_fields {
+                                    per_value_fields_ui(ui, requirement, &options, height);
+                                } else if entry.is_some() {
+                                    requirement.value_index = 0;
                                 } else {
                                     ui.allocate_ui_with_layout(
                                         egui::vec2(REQ_IDX_WIDTH, height),
@@ -7078,24 +7213,49 @@ mod tests {
             min_value: Some(80.0),
             min_percentile: Some(0.5),
             value_average: true,
+            value_checks: vec![ValueCheck {
+                value_index: 0,
+                min_value: 10.0,
+                ..ValueCheck::default()
+            }],
             ..Requirement::default()
         };
         QualityMode::Value.apply(&mut requirement);
         assert_eq!(requirement.min_tier, None);
         assert_eq!(requirement.min_value, Some(80.0));
         assert_eq!(requirement.min_percentile, None);
+        assert_eq!(requirement.value_checks.len(), 1);
 
         QualityMode::Tier.apply(&mut requirement);
         assert_eq!(requirement.min_value, None);
         assert_eq!(requirement.min_tier, Some(1));
         assert_eq!(requirement.min_percentile, None);
         assert!(!requirement.value_average);
+        assert!(requirement.value_checks.is_empty());
 
         QualityMode::Any.apply(&mut requirement);
         assert_eq!(requirement.min_tier, None);
         assert_eq!(requirement.min_value, None);
         assert_eq!(requirement.min_percentile, None);
         assert!(!requirement.value_average);
+        assert!(requirement.value_checks.is_empty());
+    }
+
+    #[test]
+    fn per_value_checks_are_created_for_combined_mods() {
+        let mut requirement = Requirement {
+            value_index: 0,
+            min_value: Some(7.0),
+            ..Requirement::default()
+        };
+        let options = vec![(0, "Armour".to_string()), (1, "Life".to_string())];
+        ensure_per_value_checks(&mut requirement, &options);
+        assert_eq!(requirement.min_value, None);
+        assert_eq!(requirement.value_checks.len(), 2);
+        assert_eq!(requirement.value_checks[0].min_value, 7.0);
+        assert_eq!(requirement.value_checks[1].min_value, 0.0);
+        assert_eq!(requirement.value_checks[0].label.as_deref(), Some("Armour"));
+        assert_eq!(requirement.value_checks[1].label.as_deref(), Some("Life"));
     }
 
     #[test]
@@ -7152,8 +7312,33 @@ mod tests {
             options.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
-        assert_eq!(options[0].1, "# to # Physical Damage [1]");
-        assert_eq!(options[2].1, "# to # Physical Damage [3]");
+        assert_eq!(options[0].1, "Physical Damage [1]");
+        assert_eq!(options[2].1, "Physical Damage [3]");
+    }
+
+    #[test]
+    fn mod_value_options_use_compact_combined_labels() {
+        let entry = pool_mod_lines(&[
+            ("# to Armour", &[(1.0, 2.0)]),
+            ("# to Evasion Rating", &[(3.0, 4.0)]),
+            ("# to maximum Energy Shield", &[(5.0, 6.0)]),
+            ("# to maximum Life", &[(7.0, 8.0)]),
+        ]);
+        let labels = mod_value_options(&entry)
+            .into_iter()
+            .map(|(_, label)| label)
+            .collect::<Vec<_>>();
+        assert_eq!(labels, vec!["Armour", "Evasion", "ES", "Life"]);
+
+        let combined = pool_mod_lines(&[
+            ("# to Armour and Evasion", &[(1.0, 2.0)]),
+            ("# to maximum Life", &[(3.0, 4.0)]),
+        ]);
+        let labels = mod_value_options(&combined)
+            .into_iter()
+            .map(|(_, label)| label)
+            .collect::<Vec<_>>();
+        assert_eq!(labels, vec!["Armour/Evasion", "Life"]);
     }
 
     fn pool_mod_lines(lines: &[(&str, &[(f64, f64)])]) -> PoolMod {

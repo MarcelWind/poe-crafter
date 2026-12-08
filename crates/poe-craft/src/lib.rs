@@ -16,7 +16,7 @@ pub use conflict::{conflict_key, mods_conflict, UsedMods};
 pub use eval::{evaluate, requirement_matches, GoalEvaluation};
 pub use plan::{
     influence_mismatch, AugmentMode, BaseSpec, Costs, Goal, Influence, Method, Plan, PlanError,
-    Requirement, Slot, StartRarity, Strategy,
+    Requirement, Slot, StartRarity, Strategy, ValueCheck,
 };
 pub use poe_timing::Rng;
 pub use pool::{
