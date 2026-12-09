@@ -21,6 +21,11 @@ use poe_item::{parse_item, Influence, ParsedItem, Rarity, Resolver};
 use crate::currency::{currencies_for, Currency};
 use crate::io::{GameIo, IoError};
 
+/// Extra attempts after a verified "currency not consumed" result. A short
+/// input lag spike can drop the click; retrying recovers without risking a
+/// double application because the stack count proved nothing was consumed.
+const MAX_CURRENCY_RETRIES: u32 = 2;
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SessionConfig {
     pub max_steps: u32,
@@ -237,6 +242,20 @@ struct HeldCurrency {
     count_before: Option<u32>,
     uses: u32,
     last_item_changed: Option<bool>,
+}
+
+enum HeldCheck {
+    Consumed,
+    NotConsumed {
+        currency: Currency,
+        before: u32,
+        after: u32,
+    },
+    CountMismatch {
+        currency: Currency,
+        before: u32,
+        after: u32,
+    },
 }
 
 pub struct CraftSession<'a> {
@@ -626,15 +645,63 @@ impl<'a> CraftSession<'a> {
                 let before_text = current.text.clone();
                 let before_fingerprint = current_fingerprint;
                 let plan_step = self.current_step_index();
-                self.begin_held(currency)?;
-                self.use_held()?;
+                let mut retries = 0u32;
+                let resolved = loop {
+                    self.begin_held(currency)?;
+                    self.use_held()?;
 
-                let mut after = self.read_snapshot()?;
-                if after.identity != current.identity {
-                    return Err(SessionError::ItemChanged);
-                }
-                let after_fingerprint = fingerprint(&after.text);
-                let item_changed = after_fingerprint != before_fingerprint;
+                    let after = self.read_snapshot()?;
+                    if after.identity != current.identity {
+                        return Err(SessionError::ItemChanged);
+                    }
+                    let after_fingerprint = fingerprint(&after.text);
+                    let item_changed = after_fingerprint != before_fingerprint;
+                    if let Some(held) = self.held.as_mut() {
+                        held.last_item_changed = Some(item_changed);
+                    }
+                    if item_changed {
+                        break (after, after_fingerprint, item_changed);
+                    }
+                    // Unchanged text may be a valid same-text reroll or a
+                    // dropped click. Release the stack so the count can tell
+                    // them apart before deciding whether to retry.
+                    match self.release_held()? {
+                        HeldCheck::Consumed => break (after, after_fingerprint, item_changed),
+                        HeldCheck::NotConsumed {
+                            currency,
+                            before,
+                            after: count,
+                        } if retries < MAX_CURRENCY_RETRIES => {
+                            retries += 1;
+                            self.warnings.push(format!(
+                                "{currency} was not consumed ({count} of {before}); retrying ({retries}/{MAX_CURRENCY_RETRIES})"
+                            ));
+                        }
+                        HeldCheck::NotConsumed {
+                            currency,
+                            before,
+                            after: count,
+                        } => {
+                            return Err(SessionError::CurrencyNotConsumed {
+                                currency,
+                                before,
+                                after: count,
+                            });
+                        }
+                        HeldCheck::CountMismatch {
+                            currency,
+                            before,
+                            after: count,
+                        } => {
+                            return Err(SessionError::CurrencyCountMismatch {
+                                currency,
+                                before,
+                                after: count,
+                            });
+                        }
+                    }
+                };
+                let (mut after, after_fingerprint, item_changed) = resolved;
                 // The stack stays held in this path, so item growth is the
                 // available signal that the application actually went through.
                 let transition = self.after_action(&after.state, action, item_changed);
@@ -649,9 +716,6 @@ impl<'a> CraftSession<'a> {
                     ),
                     None => (true, false),
                 };
-                if let Some(held) = self.held.as_mut() {
-                    held.last_item_changed = Some(item_changed);
-                }
                 if item_changed {
                     same_fingerprint = 0;
                 } else {
@@ -774,28 +838,54 @@ impl<'a> CraftSession<'a> {
                     return Err(SessionError::CurrencyMissing { currency });
                 }
 
-                self.io.apply_currency(currency)?;
+                let mut retries = 0u32;
+                let (mut after, after_fingerprint, item_changed, currency_after, consumed) = loop {
+                    self.io.apply_currency(currency)?;
 
-                let mut after = self.read_snapshot()?;
-                if after.identity != current.identity {
-                    return Err(SessionError::ItemChanged);
-                }
-                let after_fingerprint = fingerprint(&after.text);
-                let item_changed = after_fingerprint != before_fingerprint;
-                // A changed item text proves the application went through, so
-                // re-reading the stack adds nothing and a stash stack that
-                // reflows while returning to its slot can only produce a false
-                // mismatch. Only verify consumption when the item is unchanged.
-                let currency_after = if self.config.verify_currency && !item_changed {
-                    Some(self.io.read_currency(currency)?)
-                } else {
-                    None
+                    let after = self.read_snapshot()?;
+                    if after.identity != current.identity {
+                        return Err(SessionError::ItemChanged);
+                    }
+                    let after_fingerprint = fingerprint(&after.text);
+                    let item_changed = after_fingerprint != before_fingerprint;
+                    // A changed item text proves the application went through,
+                    // so re-reading the stack adds nothing and a stash stack
+                    // that reflows while returning to its slot can only produce
+                    // a false mismatch. Only verify when the item is unchanged.
+                    let currency_after = if self.config.verify_currency && !item_changed {
+                        Some(self.io.read_currency(currency)?)
+                    } else {
+                        None
+                    };
+                    let consumed = item_changed
+                        || matches!(
+                            (currency_before, currency_after),
+                            (Some(before), Some(after_count)) if after_count < before
+                        );
+                    // Only a verified non-decrease proves nothing was applied,
+                    // so it is safe to retry a dropped click. With verification
+                    // disabled the click is assumed to have landed.
+                    let not_consumed = !item_changed
+                        && matches!(
+                            (currency_before, currency_after),
+                            (Some(before), Some(after_count)) if after_count >= before
+                        );
+                    if consumed || !not_consumed || retries >= MAX_CURRENCY_RETRIES {
+                        break (
+                            after,
+                            after_fingerprint,
+                            item_changed,
+                            currency_after,
+                            consumed,
+                        );
+                    }
+                    retries += 1;
+                    if let (Some(before), Some(after_count)) = (currency_before, currency_after) {
+                        self.warnings.push(format!(
+                            "{currency} was not consumed ({after_count} of {before}); retrying ({retries}/{MAX_CURRENCY_RETRIES})"
+                        ));
+                    }
                 };
-                let consumed = item_changed
-                    || matches!(
-                        (currency_before, currency_after),
-                        (Some(before), Some(after_count)) if after_count < before
-                    );
                 let is_last = last_currency == Some(currency);
                 let transition = if is_last {
                     self.after_action(&after.state, action, consumed || item_changed)
@@ -967,8 +1057,35 @@ impl<'a> CraftSession<'a> {
     }
 
     fn end_held(&mut self) -> Result<(), SessionError> {
+        match self.release_held()? {
+            HeldCheck::Consumed => Ok(()),
+            HeldCheck::NotConsumed {
+                currency,
+                before,
+                after,
+            } => Err(SessionError::CurrencyNotConsumed {
+                currency,
+                before,
+                after,
+            }),
+            HeldCheck::CountMismatch {
+                currency,
+                before,
+                after,
+            } => Err(SessionError::CurrencyCountMismatch {
+                currency,
+                before,
+                after,
+            }),
+        }
+    }
+
+    /// Release the held stack and classify whether its use was consumed. The
+    /// caller can retry on `NotConsumed`, where the stack count proved the
+    /// application did not happen.
+    fn release_held(&mut self) -> Result<HeldCheck, SessionError> {
         let Some(held) = self.held.take() else {
-            return Ok(());
+            return Ok(HeldCheck::Consumed);
         };
         self.io.end_currency()?;
         if let Some(before) = held.count_before {
@@ -976,20 +1093,20 @@ impl<'a> CraftSession<'a> {
             // consumed. Reading it here adds nothing and can report a false
             // mismatch while a currency-tab stack reflows back into its slot.
             if held.last_item_changed == Some(true) {
-                return Ok(());
+                return Ok(HeldCheck::Consumed);
             }
             let after = self.io.read_currency(held.currency)?;
             let expected = before.saturating_sub(held.uses);
             if after != expected {
                 if held.last_item_changed == Some(false) {
-                    return Err(if after >= before {
-                        SessionError::CurrencyNotConsumed {
+                    return Ok(if after >= before {
+                        HeldCheck::NotConsumed {
                             currency: held.currency,
                             before,
                             after,
                         }
                     } else {
-                        SessionError::CurrencyCountMismatch {
+                        HeldCheck::CountMismatch {
                             currency: held.currency,
                             before,
                             after,
@@ -1002,7 +1119,7 @@ impl<'a> CraftSession<'a> {
                 ));
             }
         }
-        Ok(())
+        Ok(HeldCheck::Consumed)
     }
 
     fn identify_if_needed(
@@ -1711,6 +1828,54 @@ scour = 0.05
         assert!(report.success);
         assert!(report.warnings.is_empty());
         assert_eq!(game.currency_reads, vec![Currency::Alt]);
+    }
+
+    #[test]
+    fn retries_dropped_click_without_hold() {
+        let data = data();
+        let mut game = MockGame::new(no_life(), vec![with_life()], currencies(100));
+        game.missed_applications = 2;
+        let mut config = config();
+        config.hold_currency = false;
+        let report = CraftSession::new(plan(), &data, &mut game, config, None)
+            .unwrap()
+            .run()
+            .unwrap();
+        assert!(report.success);
+        assert_eq!(report.currency_used.get("alt"), Some(&1));
+        assert_eq!(game.applied, vec![Currency::Alt; 3]);
+        assert_eq!(game.currencies.get(&Currency::Alt), Some(&99));
+        assert!(!report.warnings.is_empty());
+    }
+
+    #[test]
+    fn retries_dropped_click_with_hold() {
+        let data = data();
+        let mut game = MockGame::new(no_life(), vec![with_life()], currencies(100));
+        game.missed_applications = 2;
+        let report = session(&data, &mut game).run().unwrap();
+        assert!(report.success);
+        assert_eq!(report.currency_used.get("alt"), Some(&1));
+        assert_eq!(game.applied, vec![Currency::Alt; 3]);
+        assert_eq!(game.currencies.get(&Currency::Alt), Some(&99));
+        assert!(!report.warnings.is_empty());
+    }
+
+    #[test]
+    fn gives_up_after_currency_retries() {
+        let data = data();
+        let mut game = MockGame::new(no_life(), vec![with_life()], currencies(100));
+        game.missed_applications = MAX_CURRENCY_RETRIES + 1;
+        let mut config = config();
+        config.hold_currency = false;
+        let result = CraftSession::new(plan(), &data, &mut game, config, None)
+            .unwrap()
+            .run();
+        assert!(matches!(
+            result,
+            Err(SessionError::CurrencyNotConsumed { .. })
+        ));
+        assert_eq!(game.applied.len(), MAX_CURRENCY_RETRIES as usize + 1);
     }
 
     #[test]

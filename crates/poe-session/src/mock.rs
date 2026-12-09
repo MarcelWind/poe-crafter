@@ -12,6 +12,8 @@ pub struct MockGame {
     pub emergency: bool,
     pub consume_currency: bool,
     pub currency_drop: u32,
+    /// Number of upcoming applications that are dropped, like a lag spike.
+    pub missed_applications: u32,
     pub lose_foreground_after: Option<usize>,
     pub emergency_after: Option<usize>,
     pub applied: Vec<Currency>,
@@ -35,6 +37,7 @@ impl MockGame {
             emergency: false,
             consume_currency: true,
             currency_drop: 1,
+            missed_applications: 0,
             lose_foreground_after: None,
             emergency_after: None,
             applied: Vec::new(),
@@ -83,6 +86,10 @@ impl GameIo for MockGame {
 
     fn apply_currency(&mut self, currency: Currency) -> Result<(), IoError> {
         self.applied.push(currency);
+        if self.missed_applications > 0 {
+            self.missed_applications -= 1;
+            return Ok(());
+        }
         if self.consume_currency {
             if let Some(count) = self.currencies.get_mut(&currency) {
                 *count = count.saturating_sub(self.currency_drop);
