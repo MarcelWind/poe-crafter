@@ -967,7 +967,15 @@ fn plan_check(cache: &Path, plan_path: &Path, item_path: &Path, json: bool) -> R
     };
 
     let base_warning = plan_base_warning(&base, &parsed, &pool);
-    let recommended = base_warning.is_none().then_some(action);
+    // An unidentified item cannot take any other currency, so the recommended
+    // action must match the session's identify-first behavior.
+    let recommended = base_warning
+        .is_none()
+        .then_some(if parsed.flags.identified {
+            action
+        } else {
+            poe_craft::NextAction::Identify
+        });
 
     if json {
         let value = serde_json::json!({

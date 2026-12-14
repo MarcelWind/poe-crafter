@@ -761,20 +761,21 @@ impl GameIo for Win32GameIo {
 
     fn prepare_source(&mut self, currency: Currency) -> Result<(), IoError> {
         let _activity = ActionGuard::new(&self.activity);
-        let (point, Some(tab_index)) = self.currency_source(currency)? else {
-            return Ok(());
-        };
-        if !self.vision.has_tabs() {
-            return Ok(());
+        let (point, tab) = self.currency_source(currency)?;
+        if let Some(tab_index) = tab {
+            if self.vision.has_tabs() {
+                self.validate_item_anchor(&[currency]).map_err(map_input)?;
+                self.prepare_source_tab(tab_index)?;
+            }
         }
-        self.validate_item_anchor(&[currency]).map_err(map_input)?;
-        self.prepare_source_tab(tab_index)?;
-        // Verify the slot even when stack-count verification is disabled: a
-        // wrong grid cell or tab must not be clicked.
+        // Verify the slot identity even when stack-count verification is
+        // disabled: a wrong or rearranged slot must never apply a different
+        // currency. This covers inventory/current-view sources too, which
+        // previously skipped the check entirely.
         let count = self.read_verified_stack(currency, point)?;
         if count == 0 {
             return Err(IoError::Preflight(format!(
-                "the configured tab slot for `{}` is empty",
+                "the configured source slot for `{}` is empty",
                 currency.key()
             )));
         }

@@ -522,6 +522,14 @@ impl<'a> CraftSession<'a> {
             &mut total_cost,
         )?;
         let mut current = self.read_snapshot()?;
+        // Never choose a currency action from an unidentified snapshot. No
+        // currency other than a Scroll of Wisdom is usable before
+        // identification, so acting here would just fail or pick a scour.
+        if !current.parsed.flags.identified {
+            return Err(SessionError::UnsupportedItem(
+                "item is unidentified; identification did not complete".to_string(),
+            ));
+        }
         self.prepare_steps(&current.state);
         current.evaluation = self.current_evaluation(&current.state);
         let mut current_fingerprint = fingerprint(&current.text);
