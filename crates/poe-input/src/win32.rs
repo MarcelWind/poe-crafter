@@ -47,7 +47,7 @@ const HOLD_SETTLE: Duration = Duration::from_millis(80);
 const HOVER_CLEAR_SETTLE: Duration = Duration::from_millis(60);
 // Longer settle for screen captures: hovering a stash tab expands the strip
 // (shifting the whole grid) and item tooltips fade out over a few frames.
-const CAPTURE_CLEAR_SETTLE: Duration = Duration::from_millis(300);
+pub(crate) const CAPTURE_CLEAR_SETTLE: Duration = Duration::from_millis(300);
 
 /// Neutral client point used to dismiss hover-only UI. Hovering an item in the
 /// stash opens an interactive tooltip that can cover currency slots or the
@@ -296,17 +296,11 @@ impl Win32Game {
     }
 
     /// Dismiss hover-only UI and give the game time to finish hiding it before
-    /// a screenshot or template match. The settle is skipped when the cursor
-    /// was already parked, so idle captures do not pay it repeatedly.
+    /// a screenshot or template match. The settle always runs: the cursor may
+    /// already be parked while a tooltip from the last hover is still visible.
     pub fn park_for_capture(&mut self) -> Result<(), InputError> {
-        let (width, height, origin_x, origin_y) = self.client_rect()?;
-        let (neutral_x, neutral_y) = neutral_point().to_screen(origin_x, origin_y, width, height);
-        let current = cursor_pos()?;
-        let moved = current.x != neutral_x || current.y != neutral_y;
         self.clear_hover()?;
-        if moved {
-            sleep(CAPTURE_CLEAR_SETTLE);
-        }
+        sleep(CAPTURE_CLEAR_SETTLE);
         Ok(())
     }
 

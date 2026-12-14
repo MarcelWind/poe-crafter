@@ -12,7 +12,9 @@ use crate::vision::{
     best_match, find_match_in_region, match_best_of, CapturedImage, GrayImage, MatchParams,
     MatchResult, VisionError,
 };
-use crate::win32::{global_cursor_position, neutral_point, InputError, Win32Game};
+use crate::win32::{
+    global_cursor_position, neutral_point, InputError, Win32Game, CAPTURE_CLEAR_SETTLE,
+};
 
 const TAB_SCROLL_STEP: i32 = 120;
 const MAX_TAB_SCROLL_STEPS: usize = 5;
@@ -43,6 +45,7 @@ struct GuardStatus {
 struct Activity {
     depth: AtomicUsize,
     epoch: AtomicU64,
+    last_change: Mutex<Option<Instant>>,
 }
 
 impl Activity {
@@ -50,11 +53,22 @@ impl Activity {
         Arc::new(Self {
             depth: AtomicUsize::new(0),
             epoch: AtomicU64::new(0),
+            last_change: Mutex::new(None),
         })
     }
 
     fn is_idle(&self) -> bool {
         self.depth.load(Ordering::Acquire) == 0
+    }
+
+    /// True once enough time has passed since the last cursor action for
+    /// hover-only UI (item tooltips, expanded tab strips) to disappear.
+    fn hover_settled(&self) -> bool {
+        self.last_change
+            .lock()
+            .ok()
+            .and_then(|last| *last)
+            .is_none_or(|at| at.elapsed() >= CAPTURE_CLEAR_SETTLE)
     }
 }
 
@@ -72,6 +86,9 @@ impl Drop for ActionGuard {
     fn drop(&mut self) {
         self.0.epoch.fetch_add(1, Ordering::AcqRel);
         self.0.depth.fetch_sub(1, Ordering::AcqRel);
+        if let Ok(mut last_change) = self.0.last_change.lock() {
+            *last_change = Some(Instant::now());
+        }
     }
 }
 
@@ -275,7 +292,10 @@ impl Win32GameIo {
                 // captured region can contain an item tooltip or a shifted
                 // stash grid. Those are transient UI, not a closed panel, so
                 // retry shortly instead.
-                if !thread_activity.is_idle() || !cursor_is_parked(&game) {
+                if !thread_activity.is_idle()
+                    || !thread_activity.hover_settled()
+                    || !cursor_is_parked(&game)
+                {
                     next = Instant::now() + GUARD_MONITOR_TICK;
                     continue;
                 }
