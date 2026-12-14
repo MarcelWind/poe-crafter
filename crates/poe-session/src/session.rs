@@ -317,6 +317,7 @@ impl<'a> CraftSession<'a> {
     }
 
     pub fn set_cancel_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.io.set_cancel_flag(flag.clone());
         self.cancel = Some(flag);
     }
 

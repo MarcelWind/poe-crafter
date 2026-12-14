@@ -2892,10 +2892,14 @@ impl PoEApp {
                 self.start_session(true);
             }
             let label = if self.running { "Stop" } else { "Start" };
-            if ui
-                .add_enabled(self.running || ready, egui::Button::new(label))
-                .clicked()
-            {
+            let response = ui.add_enabled(self.running || ready, egui::Button::new(label));
+            // Stop on mouse-down as well as click: the session continuously
+            // moves the cursor, so a press that starts on the button can have
+            // its release teleported away before egui reports a click.
+            let pressed_on_button = self.running
+                && ui.input(|input| input.pointer.primary_pressed())
+                && (response.is_pointer_button_down_on() || response.contains_pointer());
+            if response.clicked() || pressed_on_button {
                 if self.running {
                     self.stop_session();
                 } else {

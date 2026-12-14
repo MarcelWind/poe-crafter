@@ -1,6 +1,8 @@
 use std::mem::{size_of, zeroed};
 use std::ptr::null_mut;
-use std::thread::sleep;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{sleep, JoinHandle};
 use std::time::{Duration, Instant};
 
 use clipboard_win::{get_clipboard_string, set_clipboard_string};
@@ -31,11 +33,17 @@ use crate::config::ParsedHotkeys;
 use crate::vision::CapturedImage;
 
 const WINDOW_TITLE_BUFFER: usize = 512;
-const CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(3_500);
-const COPY_ATTEMPT_WAIT: Duration = Duration::from_millis(600);
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(3_000);
+const COPY_ATTEMPT_WAIT: Duration = Duration::from_millis(350);
 const COPY_MAX_ATTEMPTS: u32 = 3;
-const COPY_KEY_SETTLE: Duration = Duration::from_millis(40);
-const READ_HOVER_SETTLE: Duration = Duration::from_millis(80);
+// First copy attempt stays fast so a normal read does not dominate the
+// configured action/post-click delays. Retries use longer holds and hover
+// settles to ride out a lag spike.
+const COPY_MODIFIER_LEAD: Duration = Duration::from_millis(10);
+const COPY_FAST_KEY_HOLD: Duration = Duration::from_millis(25);
+const COPY_RETRY_KEY_HOLD: Duration = Duration::from_millis(60);
+const COPY_FAST_HOVER_SETTLE: Duration = Duration::from_millis(25);
+const COPY_RETRY_HOVER_SETTLE: Duration = Duration::from_millis(120);
 const MOVE_SETTLE: Duration = Duration::from_millis(20);
 const CLICK_SETTLE: Duration = Duration::from_millis(20);
 const POST_CLICK_SETTLE: Duration = Duration::from_millis(150);
@@ -153,10 +161,18 @@ pub struct Win32Game {
     post_click_settle: Duration,
     rng: Rng,
     hotkeys: ParsedHotkeys,
+    stop_latch: Arc<AtomicBool>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    stop_watcher_stop: Arc<AtomicBool>,
+    stop_watcher: Option<JoinHandle<()>>,
 }
 
 impl Drop for Win32Game {
     fn drop(&mut self) {
+        self.stop_watcher_stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.stop_watcher.take() {
+            let _ = handle.join();
+        }
         // Best effort: never leave a synthetic Shift key held if a session exits
         // while a currency stack is attached to the cursor.
         let _ = send_key(VK_SHIFT as u32, true);
@@ -193,6 +209,10 @@ impl Win32Game {
             post_click_settle: POST_CLICK_SETTLE,
             rng: Rng::from_entropy(),
             hotkeys: ParsedHotkeys::default(),
+            stop_latch: Arc::new(AtomicBool::new(false)),
+            cancel_flag: None,
+            stop_watcher_stop: Arc::new(AtomicBool::new(false)),
+            stop_watcher: None,
         })
     }
 
@@ -206,6 +226,34 @@ impl Win32Game {
 
     pub fn apply_hotkeys(&mut self, hotkeys: ParsedHotkeys) {
         self.hotkeys = hotkeys;
+        self.restart_stop_watcher();
+    }
+
+    /// Poll the stop shortcut in the background and latch any press. The
+    /// session spends time in sleeps and cursor moves, so a quick tap could
+    /// otherwise fall entirely between foreground stop checks.
+    fn restart_stop_watcher(&mut self) {
+        self.stop_watcher_stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.stop_watcher.take() {
+            let _ = handle.join();
+        }
+        self.stop_watcher_stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = self.stop_watcher_stop.clone();
+        let latch = self.stop_latch.clone();
+        let hotkeys = self.hotkeys.clone();
+        self.stop_watcher = Some(std::thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                if hotkeys.stop.is_down() && !hotkeys.window_shortcut_active() {
+                    latch.store(true, Ordering::Relaxed);
+                    return;
+                }
+                sleep(Duration::from_millis(10));
+            }
+        }));
+    }
+
+    pub fn set_cancel_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.cancel_flag = Some(flag);
     }
 
     /// Delay before the next client mouse action.
@@ -241,7 +289,12 @@ impl Win32Game {
     }
 
     pub fn emergency_stop(&self) -> bool {
-        self.hotkeys.stop.is_down() && !self.hotkeys.window_shortcut_active()
+        self.stop_latch.load(Ordering::Relaxed)
+            || self
+                .cancel_flag
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            || (self.hotkeys.stop.is_down() && !self.hotkeys.window_shortcut_active())
     }
 
     /// Sample one client-area pixel from the composed desktop. Sampling the
@@ -333,9 +386,8 @@ impl Win32Game {
 
     /// Hover a point for a clipboard read. Unlike `hover_at`, this always emits
     /// a fresh mouse move (nudging away and back when already on the point) and
-    /// waits long enough for the game to update the hovered item even during a
-    /// lag spike.
-    fn force_hover_at(&mut self, point: NormPoint) -> Result<(), InputError> {
+    /// waits `settle` for the game to update the hovered item.
+    fn force_hover_at(&mut self, point: NormPoint, settle: Duration) -> Result<(), InputError> {
         self.require_foreground()?;
         let (width, height, origin_x, origin_y) = self.client_rect()?;
         let (target_x, target_y) = point.to_screen(origin_x, origin_y, width, height);
@@ -362,7 +414,7 @@ impl Win32Game {
         } else {
             self.move_to(point)?;
         }
-        sleep(READ_HOVER_SETTLE);
+        sleep(settle);
         Ok(())
     }
 
@@ -517,10 +569,15 @@ impl Win32Game {
         let mut last_rejected: Option<String> = None;
         while attempts < COPY_MAX_ATTEMPTS && Instant::now() < deadline {
             attempts += 1;
-            self.force_hover_at(point)?;
+            let (hover_settle, key_hold) = if attempts == 1 {
+                (COPY_FAST_HOVER_SETTLE, COPY_FAST_KEY_HOLD)
+            } else {
+                (COPY_RETRY_HOVER_SETTLE, COPY_RETRY_KEY_HOLD)
+            };
+            self.force_hover_at(point, hover_settle)?;
             self.require_foreground()?;
             self.clear_clipboard()?;
-            self.send_copy_combo()?;
+            self.send_copy_combo(key_hold)?;
             let attempt_deadline = (Instant::now() + COPY_ATTEMPT_WAIT).min(deadline);
             loop {
                 if self.emergency_stop() {
@@ -552,15 +609,14 @@ impl Win32Game {
         })
     }
 
-    fn send_copy_combo(&mut self) -> Result<(), InputError> {
+    fn send_copy_combo(&mut self, key_hold: Duration) -> Result<(), InputError> {
         send_key(VK_CONTROL as u32, false)?;
-        sleep(COPY_KEY_SETTLE);
+        sleep(COPY_MODIFIER_LEAD);
         send_key('C' as u32, false)?;
-        sleep(COPY_KEY_SETTLE);
+        sleep(key_hold);
         send_key('C' as u32, true)?;
-        sleep(COPY_KEY_SETTLE);
+        sleep(KEY_SETTLE);
         send_key(VK_CONTROL as u32, true)?;
-        sleep(COPY_KEY_SETTLE);
         Ok(())
     }
 
@@ -589,9 +645,15 @@ impl Win32Game {
         // detour.
         self.move_to(item_point)?;
         self.wait_between_actions();
+        if self.emergency_stop() {
+            return Err(InputError::Cancelled);
+        }
         self.mouse_click(true)?;
         sleep(self.post_click_settle);
         let _ = self.clear_hover();
+        if self.emergency_stop() {
+            return Err(InputError::Cancelled);
+        }
         Ok(())
     }
 

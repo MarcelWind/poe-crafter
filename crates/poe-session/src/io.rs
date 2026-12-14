@@ -1,3 +1,6 @@
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
 use thiserror::Error;
 
 use crate::currency::Currency;
@@ -73,6 +76,10 @@ pub trait GameIo {
     /// Best-effort cleanup after a successful session. Implementations may
     /// restore UI state such as leaving the cursor on the crafted item.
     fn finish_success(&mut self) {}
+
+    /// Share the UI's stop latch with the input layer so a manual stop can
+    /// interrupt actions immediately, not only at the next session gate.
+    fn set_cancel_flag(&mut self, _flag: Arc<AtomicBool>) {}
 
     fn sleep(&mut self, millis: u64);
 }

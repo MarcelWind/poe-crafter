@@ -864,7 +864,11 @@ impl GameIo for Win32GameIo {
     }
 
     fn sleep(&mut self, millis: u64) {
-        std::thread::sleep(Duration::from_millis(millis));
+        thread::sleep(Duration::from_millis(millis));
+    }
+
+    fn set_cancel_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.game.set_cancel_flag(flag);
     }
 }
 
