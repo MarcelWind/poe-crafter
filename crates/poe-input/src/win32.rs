@@ -31,7 +31,11 @@ use crate::config::ParsedHotkeys;
 use crate::vision::CapturedImage;
 
 const WINDOW_TITLE_BUFFER: usize = 512;
-const CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(2_500);
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(3_500);
+const COPY_ATTEMPT_WAIT: Duration = Duration::from_millis(600);
+const COPY_MAX_ATTEMPTS: u32 = 3;
+const COPY_KEY_SETTLE: Duration = Duration::from_millis(40);
+const READ_HOVER_SETTLE: Duration = Duration::from_millis(80);
 const MOVE_SETTLE: Duration = Duration::from_millis(20);
 const CLICK_SETTLE: Duration = Duration::from_millis(20);
 const POST_CLICK_SETTLE: Duration = Duration::from_millis(150);
@@ -44,7 +48,6 @@ const HOVER_CLEAR_SETTLE: Duration = Duration::from_millis(60);
 // Longer settle for screen captures: hovering a stash tab expands the strip
 // (shifting the whole grid) and item tooltips fade out over a few frames.
 const CAPTURE_CLEAR_SETTLE: Duration = Duration::from_millis(300);
-const COPY_KEYS: [i32; 2] = [VK_CONTROL, 'C' as i32];
 
 /// Neutral client point used to dismiss hover-only UI. Hovering an item in the
 /// stash opens an interactive tooltip that can cover currency slots or the
@@ -334,6 +337,41 @@ impl Win32Game {
         self.move_to(point)
     }
 
+    /// Hover a point for a clipboard read. Unlike `hover_at`, this always emits
+    /// a fresh mouse move (nudging away and back when already on the point) and
+    /// waits long enough for the game to update the hovered item even during a
+    /// lag spike.
+    fn force_hover_at(&mut self, point: NormPoint) -> Result<(), InputError> {
+        self.require_foreground()?;
+        let (width, height, origin_x, origin_y) = self.client_rect()?;
+        let (target_x, target_y) = point.to_screen(origin_x, origin_y, width, height);
+        let (neutral_x, neutral_y) = neutral_point().to_screen(origin_x, origin_y, width, height);
+        let current = cursor_pos()?;
+        if current.x == target_x && current.y == target_y {
+            if width > 1 {
+                let nudge_x = if target_x + 1 < origin_x + width {
+                    target_x + 1
+                } else {
+                    target_x - 1
+                };
+                if nudge_x >= origin_x && nudge_x < origin_x + width {
+                    set_cursor(nudge_x, target_y)?;
+                    sleep(MOVE_SETTLE);
+                    set_cursor(target_x, target_y)?;
+                    sleep(MOVE_SETTLE);
+                }
+            }
+        } else if current.x != neutral_x || current.y != neutral_y {
+            self.move_to(neutral_point())?;
+            sleep(HOVER_CLEAR_SETTLE);
+            self.move_to(point)?;
+        } else {
+            self.move_to(point)?;
+        }
+        sleep(READ_HOVER_SETTLE);
+        Ok(())
+    }
+
     /// Move, click once, and settle. Used for tab-strip selection.
     pub fn click_point(&mut self, point: NormPoint, left: bool) -> Result<(), InputError> {
         self.require_foreground()?;
@@ -433,14 +471,18 @@ impl Win32Game {
     }
 
     fn read_item_at(&mut self, point: NormPoint) -> Result<String, InputError> {
-        self.hover_at(point)?;
-        self.require_foreground()?;
-
         // Advanced Mod Descriptions is enabled, so the game's Ctrl+C copy
         // already includes the affix headers, tiers, and roll ranges.
-        self.clear_clipboard()?;
-        self.send_key_combo(&COPY_KEYS)?;
-        self.wait_for_clipboard(looks_like_equipment_text)
+        match self.copy_text_until(point, looks_like_equipment_text)? {
+            CopyOutcome::Accepted(text) => Ok(text),
+            CopyOutcome::Rejected { attempts, text } => Err(InputError::Timeout(format!(
+                "clipboard text after {attempts} attempts; last clipboard: {}",
+                clipboard_preview(&text)
+            ))),
+            CopyOutcome::Empty { attempts } => Err(InputError::Timeout(format!(
+                "clipboard text after {attempts} attempts; clipboard remained empty"
+            ))),
+        }
     }
 
     pub fn read_currency(&mut self, point: NormPoint) -> Result<StackRead, InputError> {
@@ -451,39 +493,81 @@ impl Win32Game {
     }
 
     fn read_currency_at(&mut self, point: NormPoint) -> Result<StackRead, InputError> {
-        // The cursor often arrives here straight from the item anchor. Route
-        // through the neutral point so an item tooltip that covers this slot
-        // cannot keep the item hovered (which would copy the item text).
-        self.hover_at(point)?;
-        self.require_foreground()?;
-        self.clear_clipboard()?;
-        self.send_key_combo(&COPY_KEYS)?;
+        match self.copy_text_until(point, |text| parse_stack_text(text).is_some())? {
+            CopyOutcome::Accepted(text) => Ok(parse_stack_text(&text)
+                .expect("accepted clipboard text must parse as a currency stack")),
+            CopyOutcome::Rejected { attempts, text } => Err(InputError::Input(format!(
+                "clipboard text is not a currency stack after {attempts} attempts: {}",
+                clipboard_preview(&text)
+            ))),
+            // An empty currency slot produces no clipboard text. Treat it as
+            // zero so the session aborts before attempting a click.
+            CopyOutcome::Empty { .. } => Ok(StackRead {
+                display_name: String::new(),
+                count: 0,
+            }),
+        }
+    }
+
+    /// Repeatedly hover, send Ctrl+C, and wait for matching clipboard text.
+    /// A dropped keypress, stale hover, or clipboard collision is retried
+    /// instead of immediately waiting out the full timeout on a static
+    /// clipboard.
+    fn copy_text_until(
+        &mut self,
+        point: NormPoint,
+        accept: impl Fn(&str) -> bool,
+    ) -> Result<CopyOutcome, InputError> {
         let deadline = Instant::now() + CLIPBOARD_TIMEOUT;
-        while Instant::now() < deadline {
-            if self.emergency_stop() {
-                return Err(InputError::Cancelled);
-            }
-            if !self.is_foreground() {
-                return Err(InputError::NotForeground);
-            }
-            match get_clipboard_string() {
-                Ok(text) if !text.trim().is_empty() => {
-                    if let Some(read) = parse_stack_text(&text) {
-                        return Ok(read);
-                    }
-                    return Err(InputError::Input(
-                        "clipboard text is not a currency stack".to_string(),
-                    ));
+        let mut attempts = 0u32;
+        let mut last_rejected: Option<String> = None;
+        while attempts < COPY_MAX_ATTEMPTS && Instant::now() < deadline {
+            attempts += 1;
+            self.force_hover_at(point)?;
+            self.require_foreground()?;
+            self.clear_clipboard()?;
+            self.send_copy_combo()?;
+            let attempt_deadline = (Instant::now() + COPY_ATTEMPT_WAIT).min(deadline);
+            loop {
+                if self.emergency_stop() {
+                    return Err(InputError::Cancelled);
                 }
-                _ => sleep(CLIPBOARD_POLL),
+                if !self.is_foreground() {
+                    return Err(InputError::NotForeground);
+                }
+                match get_clipboard_string() {
+                    Ok(text) if accept(&text) => return Ok(CopyOutcome::Accepted(text)),
+                    Ok(text) if !text.trim().is_empty() => {
+                        // The game copied something else (for example the
+                        // previously hovered currency). Retrying the copy is
+                        // more useful than polling the same rejected text.
+                        last_rejected = Some(text);
+                        break;
+                    }
+                    _ => {}
+                }
+                if Instant::now() >= attempt_deadline {
+                    break;
+                }
+                sleep(CLIPBOARD_POLL);
             }
         }
-        // An empty currency slot produces no clipboard text. Treat it as zero so
-        // the session aborts before attempting a click.
-        Ok(StackRead {
-            display_name: String::new(),
-            count: 0,
+        Ok(match last_rejected {
+            Some(text) => CopyOutcome::Rejected { attempts, text },
+            None => CopyOutcome::Empty { attempts },
         })
+    }
+
+    fn send_copy_combo(&mut self) -> Result<(), InputError> {
+        send_key(VK_CONTROL as u32, false)?;
+        sleep(COPY_KEY_SETTLE);
+        send_key('C' as u32, false)?;
+        sleep(COPY_KEY_SETTLE);
+        send_key('C' as u32, true)?;
+        sleep(COPY_KEY_SETTLE);
+        send_key(VK_CONTROL as u32, true)?;
+        sleep(COPY_KEY_SETTLE);
+        Ok(())
     }
 
     pub fn begin_hold(&mut self, currency_point: NormPoint) -> Result<(), InputError> {
@@ -564,26 +648,6 @@ impl Win32Game {
         // currency slot again: doing so picks the remaining stack back up and
         // leaves it attached to the cursor.
         Ok(())
-    }
-
-    pub fn wait_for_clipboard(
-        &mut self,
-        accept: impl Fn(&str) -> bool,
-    ) -> Result<String, InputError> {
-        let deadline = Instant::now() + CLIPBOARD_TIMEOUT;
-        while Instant::now() < deadline {
-            if self.emergency_stop() {
-                return Err(InputError::Cancelled);
-            }
-            if !self.is_foreground() {
-                return Err(InputError::NotForeground);
-            }
-            match get_clipboard_string() {
-                Ok(text) if accept(&text) => return Ok(text),
-                _ => sleep(CLIPBOARD_POLL),
-            }
-        }
-        Err(InputError::Timeout("clipboard text".to_string()))
     }
 
     fn clear_clipboard(&mut self) -> Result<(), InputError> {
@@ -790,20 +854,6 @@ fn send_key(vk: u32, up: bool) -> Result<(), InputError> {
     send_input(&input)
 }
 
-impl Win32Game {
-    fn send_key_combo(&mut self, keys: &[i32]) -> Result<(), InputError> {
-        for key in keys {
-            send_key(*key as u32, false)?;
-            sleep(KEY_SETTLE);
-        }
-        for key in keys.iter().rev() {
-            send_key(*key as u32, true)?;
-            sleep(KEY_SETTLE);
-        }
-        Ok(())
-    }
-}
-
 fn send_input(input: &INPUT) -> Result<(), InputError> {
     let sent = unsafe {
         SendInput(
@@ -816,6 +866,25 @@ fn send_input(input: &INPUT) -> Result<(), InputError> {
         return Err(InputError::Input("SendInput failed".to_string()));
     }
     Ok(())
+}
+
+enum CopyOutcome {
+    Accepted(String),
+    Rejected { attempts: u32, text: String },
+    Empty { attempts: u32 },
+}
+
+fn clipboard_preview(text: &str) -> String {
+    let joined = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if joined.is_empty() {
+        return "empty".to_string();
+    }
+    let preview: String = joined.chars().take(120).collect();
+    if joined.chars().count() > 120 {
+        format!("{preview}...")
+    } else {
+        preview
+    }
 }
 
 fn looks_like_equipment_text(text: &str) -> bool {
@@ -874,5 +943,19 @@ mod tests {
             parse_stack_text("Item Class: Stackable Currency\nRarity: Currency\nChaos Orb\n")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn clipboard_preview_collapses_whitespace_and_truncates() {
+        let text = "Item Class: Stackable Currency\nRarity: Currency\nOrb of Scouring\n";
+        assert_eq!(
+            clipboard_preview(text),
+            "Item Class: Stackable Currency Rarity: Currency Orb of Scouring"
+        );
+        assert_eq!(clipboard_preview("  \n\t"), "empty");
+        let long = "x".repeat(150);
+        let preview = clipboard_preview(&long);
+        assert_eq!(preview.chars().count(), 123);
+        assert!(preview.ends_with("..."));
     }
 }
